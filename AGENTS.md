@@ -509,6 +509,13 @@
 - **验证方式**：`cargo build -p main`；实机启动应用确认弹窗恒在主窗口之上；用 KWin 脚本枚举窗口验证合成器侧关系：`qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript <js>` 后调用 `org.kde.kwin.Scripting.start`，脚本内 `print()` 输出到 `journalctl --user`，确认弹窗 `modal=true` 且 `transientFor` 指向主窗口。
 - **适用范围**：所有通过 `one_core::popup_window::open_popup_window` 打开的独立弹窗（恢复连接、新建连接、LLM 提供商、凭证、数据传输向导等）；Wayland 与 X11 两个后端。
 
+- **标题**：给 `vendor/zed` 的 gpui 结构体增删字段后，必须同步 macOS 后端的穷尽解构模式，否则只有 macOS 打包会编译失败。
+- **触发信号**：`script/package-macos-local.sh` 在 `cargo build` 阶段报 `error[E0027]: pattern does not mention field 'xxx'`，错误位置落在 `vendor/zed/crates/gpui/src/platform/mac/window.rs`；而同一份代码在 Linux 上 `cargo build -p main` 正常，毫无征兆。
+- **根因 / 约束**：`vendor/zed/crates/gpui/src/platform.rs` 的 `pub(crate) struct WindowParams` 被 macOS 后端以**穷尽解构模式**消费（`WindowParams { bounds, titlebar, kind, ... }: WindowParams`），Rust 要求穷尽模式必须列出全部字段，新增字段即报 E0027。X11 / Wayland / Windows / headless 后端一律按字段访问（`params: WindowParams` 后取 `params.xxx`），不受影响；因此这类破坏**只在 macOS 构建期暴露**，而 macOS 构建往往只发生在发版打包，Linux 日常开发完全无感。本仓 `parent_window` 字段即由此漏改（Linux 弹窗父窗口补丁引入），拖到 macOS 发版打包才炸。
+- **正确做法**：改动 gpui 结构体字段后立刻全量搜解构点：`rg "WindowParams \{" vendor/zed/crates/gpui/src/`。macOS 后端补 `parent_window: _` 即可（mac 自行推导父窗口：有主窗口走 `NSApp.mainWindow` + `beginSheet`，无主窗口降级 `NSFloatingWindowLevel` 浮层），不要为了让 mac 也"生效"而改写其父窗口推导逻辑。
+- **验证方式**：`bash script/package-macos-local.sh` 完整跑通并产出 `target/OmniHub.app`；改动 gpui 结构体后另跑 `cargo build -p main`（Linux）确认无回归。
+- **适用范围**：所有对 `vendor/zed/crates/gpui` 结构体（`WindowParams`、`WindowOptions` 等）的字段增删；macOS 发版打包前必须完整跑一次本仓打包脚本，不能只信 Linux 的 `cargo build`。
+
 ### 执行原则
 
 1. 先澄清，再实现；先缩小边界，再扩展范围。

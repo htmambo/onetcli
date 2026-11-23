@@ -597,6 +597,9 @@ impl MacWindow {
             bounds,
             titlebar,
             kind,
+            // macOS 自行推导父窗口（NSApp.mainWindow + beginSheet，无主窗口时降级为
+            // NSFloatingWindowLevel 浮层），不使用显式传入的 parent_window。
+            parent_window: _,
             is_movable,
             is_resizable,
             is_minimizable,
