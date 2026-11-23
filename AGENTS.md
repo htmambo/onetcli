@@ -496,10 +496,10 @@
 - **适用范围**：`crates/ssh` 主机密钥校验、终端/SFTP 连接错误覆盖层；其他需要"异步底层 + UI 确认"的场景可复刻该模式。
 
 - **标题**：macOS 下启动期弹窗被主窗口覆盖时，先查 `NSApp.mainWindow` 是否为空，不要先调 z-order。
-- **触发信号**：启动阶段弹出的 Dialog（如「恢复连接」）表现为普通窗口，点击主窗口后被盖住，但 Esc 可关闭；其他用户主动打开的弹窗行为正常。
-- **根因 / 约束**：`vendor/zed/crates/gpui/src/platform/mac/window.rs` 的 `WindowKind::Dialog` 分支只有 `NSApp.mainWindow` 非空时才 `beginSheet`；应用尚未激活或没有 key window 时该值为 null，窗口停留在 `NSNormalWindowLevel`，因此可被主窗口覆盖。`window.activate_window()` 不可依赖：mac 的 `activate()` 经 foreground executor 异步投递 `makeKeyAndOrderFront`，无法保证在创建弹窗前完成，且应用未激活时也不会设置 `mainWindow`。
-- **正确做法**：Dialog 在无主窗口时退化为应用级浮层：`setLevel_(NSFloatingWindowLevel)` + `setHidesOnDeactivate:YES`，既保证在应用内始终置顶，又避免遮挡其他应用；有主窗口时保持原有 sheet 行为。
-- **验证方式**：`cargo check -p main`；启动应用后不先点击主窗口，确认恢复连接弹窗始终在主窗口之上，切到其他应用时自动隐藏、切回后恢复。
+- **触发信号**：启动阶段弹出的 Dialog（如「恢复连接」）表现为普通窗口，点击主窗口后被盖住，但 Esc 可关闭；或弹窗浮在顶层但主窗口仍可点击操作（`sheet` 未建立，退化成非模态浮层）；其他用户主动打开的弹窗行为正常。
+- **根因 / 约束**：`vendor/zed/crates/gpui/src/platform/mac/window.rs` 的 `WindowKind::Dialog` 分支原来只在 `NSApp.mainWindow` 非空时 `beginSheet`；应用尚未激活或没有 key window 时该值为 null，窗口停留在 `NSNormalWindowLevel`，因此可被主窗口覆盖（现在改为优先按显式 `parent_window` 反查父窗口，见"正确做法"）。`window.activate_window()` 不可依赖：mac 的 `activate()` 经 foreground executor 异步投递 `makeKeyAndOrderFront`，无法保证在创建弹窗前完成，且应用未激活时也不会设置 `mainWindow`。
+- **正确做法**：Dialog 优先用 `WindowParams.parent_window` 显式句柄 `beginSheet`（窗口模态，与 Linux/Windows 一致）。显式句柄通过遍历 `NSApp.windows` 比较 `get_window_state(...).handle` 反查，只对 `GPUIWindow`/`GPUIPanel` 取状态（其他 AppKit 窗口没有 `WINDOW_STATE_IVAR`；取锁用 `try_lock` 防同线程重入）。找到后沿 `attachedSheet` 追到链尾再挂（一个窗口同时只能挂一个 sheet）。显式父未找到/不可见时打 `warn` 并退化为应用级浮层，**不改挂**其它窗口（模态宿主不能被静默替换）；只有调用方未指定父窗口时才回退 `NSApp.mainWindow`。浮层分支保留 `setLevel_(NSFloatingWindowLevel)` + `setHidesOnDeactivate:YES`，保证应用内置顶且不遮挡其他应用。**不要**只依赖 `NSApp.mainWindow`：启动期该值为空，弹窗会退化为非模态浮层、主窗口仍可交互。
+- **验证方式**：`cargo check -p main`（会连带编译 vendored gpui；如需单独检查，在 `vendor/zed` 目录内执行 `cargo check -p gpui`）；启动应用后确认恢复连接弹窗打开期间主窗口的连接卡片/菜单不可点击，关闭后恢复；切到其他应用时弹窗隐藏、切回后恢复。
 - **适用范围**：所有启动早期通过 `open_popup_window` 打开的 `WindowKind::Dialog` 弹窗（恢复连接、启动期提示等）。
 
 - **标题**：Linux（Wayland/X11）弹窗被主窗口覆盖时，先查弹窗的 transient 父窗口有没有被解析出来，不要先调 z-order。
@@ -512,7 +512,7 @@
 - **标题**：给 `vendor/zed` 的 gpui 结构体增删字段后，必须同步 macOS 后端的穷尽解构模式，否则只有 macOS 打包会编译失败。
 - **触发信号**：`script/package-macos-local.sh` 在 `cargo build` 阶段报 `error[E0027]: pattern does not mention field 'xxx'`，错误位置落在 `vendor/zed/crates/gpui/src/platform/mac/window.rs`；而同一份代码在 Linux 上 `cargo build -p main` 正常，毫无征兆。
 - **根因 / 约束**：`vendor/zed/crates/gpui/src/platform.rs` 的 `pub(crate) struct WindowParams` 被 macOS 后端以**穷尽解构模式**消费（`WindowParams { bounds, titlebar, kind, ... }: WindowParams`），Rust 要求穷尽模式必须列出全部字段，新增字段即报 E0027。X11 / Wayland / Windows / headless 后端一律按字段访问（`params: WindowParams` 后取 `params.xxx`），不受影响；因此这类破坏**只在 macOS 构建期暴露**，而 macOS 构建往往只发生在发版打包，Linux 日常开发完全无感。本仓 `parent_window` 字段即由此漏改（Linux 弹窗父窗口补丁引入），拖到 macOS 发版打包才炸。
-- **正确做法**：改动 gpui 结构体字段后立刻全量搜解构点：`rg "WindowParams \{" vendor/zed/crates/gpui/src/`。macOS 后端补 `parent_window: _` 即可（mac 自行推导父窗口：有主窗口走 `NSApp.mainWindow` + `beginSheet`，无主窗口降级 `NSFloatingWindowLevel` 浮层），不要为了让 mac 也"生效"而改写其父窗口推导逻辑。
+- **正确做法**：改动 gpui 结构体字段后立刻全量搜解构点：`rg "WindowParams \{" vendor/zed/crates/gpui/src/`。macOS 后端也要读取 `parent_window`（用显式句柄反查原生窗口并 `beginSheet`，取不到再回退 `NSApp.mainWindow`，仍取不到才降级 `NSFloatingWindowLevel` 浮层）；新增字段时不要顺手写成 `parent_window: _`，那会把 macOS 的模态父窗口解析重新打回"只认 mainWindow"。
 - **验证方式**：`bash script/package-macos-local.sh` 完整跑通并产出 `target/OmniHub.app`；改动 gpui 结构体后另跑 `cargo build -p main`（Linux）确认无回归。
 - **适用范围**：所有对 `vendor/zed/crates/gpui` 结构体（`WindowParams`、`WindowOptions` 等）的字段增删；macOS 发版打包前必须完整跑一次本仓打包脚本，不能只信 Linux 的 `cargo build`。
 

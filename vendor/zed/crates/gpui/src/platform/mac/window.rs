@@ -597,9 +597,7 @@ impl MacWindow {
             bounds,
             titlebar,
             kind,
-            // macOS 自行推导父窗口（NSApp.mainWindow + beginSheet，无主窗口时降级为
-            // NSFloatingWindowLevel 浮层），不使用显式传入的 parent_window。
-            parent_window: _,
+            parent_window,
             is_movable,
             is_resizable,
             is_minimizable,
@@ -860,22 +858,56 @@ impl MacWindow {
                     );
                 }
                 WindowKind::Dialog => {
-                    if !main_window.is_null() {
-                        let parent = {
-                            let active_sheet: id = msg_send![main_window, attachedSheet];
-                            if active_sheet.is_null() {
-                                main_window
-                            } else {
-                                active_sheet
-                            }
+                    // 优先挂到显式父窗口：启动阶段应用可能尚未激活，此时
+                    // NSApp.mainWindow 为空，单靠它只能退化为非模态浮层，主窗口仍可交互。
+                    // 显式句柄可在启动期确定地建出 sheet，与 Linux/Windows 的模态语义对齐。
+                    let explicit_parent = parent_window.and_then(|parent_handle| {
+                        let Some(native_parent) = native_window_for_handle(parent_handle) else {
+                            log::warn!(
+                                "macOS dialog: 未找到显式父窗口对应的原生窗口（可能已关闭），退化为浮层"
+                            );
+                            return None;
                         };
+
+                        // 父窗口不可见时 beginSheet 不会显示，宁可回退，避免弹窗整体不可见。
+                        let visible: BOOL = msg_send![native_parent, isVisible];
+                        if visible != YES {
+                            log::warn!("macOS dialog: 显式父窗口不可见，退化为浮层");
+                            return None;
+                        }
+
+                        Some(native_parent)
+                    });
+                    // 显式父窗口不可用时保持浮层兜底，不改挂到其它窗口：调用方指定的
+                    // 模态宿主不能被静默替换；只有未指定父窗口时才回退 NSApp.mainWindow。
+                    let parent = match parent_window {
+                        Some(_) => explicit_parent,
+                        None => (!main_window.is_null()).then_some(main_window),
+                    };
+
+                    if let Some(mut parent) = parent {
+                        // 追到 sheet 链叶子：AppKit 一个窗口同时只能挂一个 sheet，
+                        // 直接挂到已有 sheet 的窗口上会让新 sheet 不显示。
+                        loop {
+                            let next: id = msg_send![parent, attachedSheet];
+                            if next.is_null() {
+                                break;
+                            }
+                            parent = next;
+                        }
                         let _: () =
                             msg_send![parent, beginSheet: native_window completionHandler: nil];
+                        // retain：父窗口可能是另一个弹窗，生命周期不保证覆盖 sheet；
+                        // MacWindow::drop 会持有该指针调用 endSheet / release。
+                        let _: id = msg_send![parent, retain];
                         sheet_parent = Some(parent);
                     } else {
-                        // 启动阶段应用可能尚未激活，此时 NSApp.mainWindow 为空，无法挂载
-                        // sheet。退化为应用级浮层：保持在普通窗口之上，并在应用失活时隐藏，
-                        // 避免启动提示弹窗被主窗口覆盖，同时不遮挡其他应用。
+                        // 无任何可用父窗口（如应用级提示）时退化为应用级浮层：
+                        // 保持在普通窗口之上，并在应用失活时隐藏，避免启动提示弹窗被
+                        // 主窗口覆盖，同时不遮挡其他应用。
+                        log::debug!(
+                            "macOS dialog: 无可用父窗口（未传显式句柄或已回退），退化为非模态浮层"
+                        );
                         native_window.setLevel_(NSFloatingWindowLevel);
                         let _: () = msg_send![native_window, setHidesOnDeactivate: YES];
                     }
@@ -1019,6 +1051,7 @@ impl Drop for MacWindow {
                 unsafe {
                     if let Some(parent) = sheet_parent {
                         let _: () = msg_send![parent, endSheet: window];
+                        let _: () = msg_send![parent, release];
                     }
                     window.close();
                     window.autorelease();
@@ -1707,6 +1740,59 @@ fn get_scale_factor(native_window: id) -> f32 {
     // it was rendered for real.
     // Regardless, attempt to avoid the issue here.
     if factor == 0.0 { 2. } else { factor }
+}
+
+/// 通过 gpui 窗口句柄反查原生 NSWindow。
+///
+/// `WindowParams::parent_window` 只携带 gpui 层句柄，macOS 后端需要原生窗口才能
+/// `beginSheet`。`NSApp.windows` 包含应用创建的全部窗口（含尚未 order front 的），
+/// 因此应用启动、主窗口还不是 key window 时同样能命中。
+///
+/// 注意：只有 gpui 自己创建的 `GPUIWindow` / `GPUIPanel` 持有 `WINDOW_STATE_IVAR`，
+/// 必须先在类判断里过滤，再读取窗口状态。
+unsafe fn native_window_for_handle(handle: AnyWindowHandle) -> Option<id> {
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        let windows: id = msg_send![app, windows];
+        if windows.is_null() {
+            return None;
+        }
+
+        let count: NSUInteger = msg_send![windows, count];
+        for i in 0..count {
+            let window: id = msg_send![windows, objectAtIndex: i];
+            if window.is_null() {
+                continue;
+            }
+
+            let is_gpui_window: BOOL = msg_send![window, isKindOfClass: WINDOW_CLASS];
+            let is_gpui_panel: BOOL = msg_send![window, isKindOfClass: PANEL_CLASS];
+            if is_gpui_window == NO && is_gpui_panel == NO {
+                continue;
+            }
+
+            // 刚 alloc 出来、尚未挂上状态窗口（例如正在创建的弹窗自身）ivar 仍为
+            // null，此时不能走 get_window_state。
+            let state_ptr: *mut c_void = *(*window).get_ivar(WINDOW_STATE_IVAR);
+            if state_ptr.is_null() {
+                continue;
+            }
+
+            // 用 try_lock 而不是 lock：open_window 可能与目标窗口的事件回调同线程
+            // 重入，拿不到锁时跳过该候选，宁可回退也不要互锁。
+            let state = get_window_state(&*window);
+            match state.try_lock() {
+                Some(state) => {
+                    if state.handle == handle {
+                        return Some(window);
+                    }
+                }
+                None => log::debug!("macOS dialog: 窗口状态被占用，跳过该候选窗口"),
+            }
+        }
+
+        None
+    }
 }
 
 unsafe fn get_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {

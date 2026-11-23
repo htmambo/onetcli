@@ -1255,9 +1255,13 @@ pub struct WindowOptions {
     /// `WM_TRANSIENT_FOR`，Wayland 设置 `xdg_toplevel.set_parent` + `xdg_dialog`。
     /// 合成器据此保证子窗口位于父窗口之上，并阻断父窗口输入。
     ///
-    /// `None` 表示沿用平台默认行为（当前为"当前键盘焦点窗口"）。应用启动期
-    /// 主窗口可能尚未获得键盘焦点，此时必须显式指定父窗口，否则弹窗会退化成
-    /// 独立顶层窗口并被主窗口覆盖。
+    /// macOS 据此为 `WindowKind::Dialog` 找到父窗口并挂成 sheet；反查失败才回退
+    /// `NSApp.mainWindow`。应用启动期 `NSApp.mainWindow` 为空，只靠默认推导会让
+    /// 弹窗退化为非模态浮层。
+    ///
+    /// `None` 表示沿用平台默认行为（当前为"当前键盘焦点窗口" / macOS 的
+    /// `NSApp.mainWindow`）。应用启动期主窗口可能尚未获得键盘焦点，此时必须
+    /// 显式指定父窗口，否则弹窗会退化成独立顶层窗口并被主窗口覆盖。
     pub parent_window: Option<AnyWindowHandle>,
 
     /// Whether the window should be movable by the user
@@ -1310,11 +1314,12 @@ pub(crate) struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub kind: WindowKind,
 
-    /// 显式指定的父窗口，仅 Linux（X11/Wayland）读取。
+    /// 显式指定的父窗口，由 Linux（X11/Wayland）与 macOS 读取。
     ///
-    /// 其他平台自行推导父窗口，该字段在这些平台不被使用。
+    /// Linux 据此建立 transient / modal；macOS 据此反查原生窗口并挂成 sheet。
+    /// 其余平台自行推导父窗口，该字段在这些平台不被使用。
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "freebsd")),
+        not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
         allow(dead_code)
     )]
     pub parent_window: Option<AnyWindowHandle>,
