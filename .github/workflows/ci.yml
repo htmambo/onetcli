@@ -64,13 +64,13 @@ jobs:
         run: |
           python3 scripts/check_clippy_diff.py clippy.json
       - name: Focused checks (macOS)
+        # 测试统一由下方 `cargo test --all` 覆盖，这里只做快速编译检查，
+        # 避免同一 job 内把 main / gpui-component 编译并测试两遍。
         if: ${{ matrix.run_on == 'macos-latest' }}
         run: |
           cargo check -p main
           cargo check -p one-core
           cargo check -p terminal_view
-          cargo test -p main
-          cargo test -p gpui-component
       - name: Test Linux
         if: ${{ matrix.run_on == 'ubuntu-latest' }}
         run: |

@@ -1358,14 +1358,15 @@ impl MongoTreeView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entry = match self.flat_entries.get(index).cloned() {
-            Some(entry) => entry,
+        // 只提取渲染真正需要的标量字段：MongoNode 携带整棵 children 子树，
+        // 整节点 clone 会让每个可见行按子树规模复制。
+        let (node_id, depth) = match self.flat_entries.get(index) {
+            Some(entry) => (entry.node_id.clone(), entry.depth),
             None => return div().into_any_element(),
         };
 
-        let node_id = entry.node_id.clone();
-        let node = match self.nodes.get(&node_id).cloned() {
-            Some(node) => node,
+        let (node_name, node_type) = match self.nodes.get(&node_id) {
+            Some(node) => (node.name.clone(), node.node_type.clone()),
             None => return div().into_any_element(),
         };
 
@@ -1375,14 +1376,14 @@ impl MongoTreeView {
         let is_expanded = self.expanded_nodes.contains(&node_id);
         let show_arrow = self.should_show_arrow(&node_id);
 
-        let icon = match node.node_type {
+        let icon = match node_type {
             MongoNodeType::Connection => IconName::MongoDB,
             MongoNodeType::Database => IconName::Database,
             MongoNodeType::Collection => IconName::Table,
         }
         .color();
 
-        let indent = px((entry.depth as f32) * 12.0);
+        let indent = px((depth as f32) * 12.0);
         let click_node_id = node_id.clone();
         let view_for_click = cx.entity().clone();
         let view_for_double_click = cx.entity().clone();
@@ -1496,7 +1497,7 @@ impl MongoTreeView {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .child(node.name),
+                    .child(node_name),
             )
             .when(is_loading, |this| {
                 this.child(Spinner::new().with_size(Size::Small))

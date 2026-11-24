@@ -829,12 +829,14 @@ impl DataGrid {
                             let mut rowids = Vec::new();
                             let rows: Vec<Vec<Option<String>>> = query_result
                                 .rows
-                                .iter()
+                                .into_iter()
                                 .map(|row| {
-                                    if let Some(first) = row.first() {
-                                        rowids.push(first.clone().unwrap_or_default());
+                                    // 保持既有语义：首列作为 rowid，且不出现在可见列中。
+                                    let mut cells = row.into_iter();
+                                    if let Some(first) = cells.next() {
+                                        rowids.push(first.unwrap_or_default());
                                     }
-                                    row.iter().skip(1).cloned().collect()
+                                    cells.collect()
                                 })
                                 .collect();
                             (columns, rows, rowids)
@@ -844,11 +846,8 @@ impl DataGrid {
                                 .iter()
                                 .map(|col| Column::new(col.clone(), col.clone()))
                                 .collect();
-                            let rows: Vec<Vec<Option<String>>> = query_result
-                                .rows
-                                .iter()
-                                .map(|row| row.iter().cloned().collect())
-                                .collect();
+                            // 行数据由表格接管，避免每个单元格再克隆一次。
+                            let rows = query_result.rows;
                             (columns, rows, Vec::new())
                         };
 
@@ -1361,11 +1360,8 @@ impl DataGrid {
                             .iter()
                             .map(|col| Column::new(col.clone(), col.clone()))
                             .collect();
-                        let rows: Vec<Vec<Option<String>>> = query_result
-                            .rows
-                            .iter()
-                            .map(|row| row.iter().cloned().collect())
-                            .collect();
+                        // 行数据直接移动给表格，避免逐单元格克隆。
+                        let rows = query_result.rows;
                         cx.update(|cx| {
                             table.update(cx, |state, cx| {
                                 if let Some(columns) = column_meta {

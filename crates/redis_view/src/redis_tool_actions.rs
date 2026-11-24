@@ -3,7 +3,8 @@
 use crate::redis_pubsub::{PubSubMessage, SubscriptionCommand};
 use crate::redis_tool_data::{build_publish_command, slowlog_reset_command};
 use crate::redis_tool_view::{
-    AUTO_REFRESH_SECONDS, ActionState, MAX_RECEIVED_MESSAGES, PubSubBodyTab, RedisToolView,
+    AUTO_REFRESH_SECONDS, ActionState, MAX_PUBSUB_BATCH, MAX_RECEIVED_MESSAGES, PubSubBodyTab,
+    RedisToolView,
 };
 use crate::{GlobalRedisState, RedisValue};
 use gpui::{Context, Window};
@@ -241,13 +242,18 @@ impl RedisToolView {
         cx.notify();
     }
 
-    /// 把新消息追加到环形缓冲,超过上限时丢弃最旧的。
-    pub(crate) fn push_received_message(&mut self, msg: PubSubMessage, cx: &mut Context<Self>) {
-        self.received_messages.push_back(msg);
-        while self.received_messages.len() > MAX_RECEIVED_MESSAGES {
-            self.received_messages.pop_front();
+    /// 把一批新消息追加到环形缓冲,超过上限时丢弃最旧的。
+    ///
+    /// 高频频道下逐条 `cx.notify()` 会让每条消息都触发一次实体更新；
+    /// 消费循环把同一时刻到达的消息合并后统一通知一次。
+    pub(crate) fn push_received_messages(
+        &mut self,
+        messages: impl IntoIterator<Item = PubSubMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        if append_received_messages(&mut self.received_messages, messages, MAX_RECEIVED_MESSAGES) {
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// 后台监听任务退出时被调用。
@@ -320,14 +326,23 @@ impl RedisToolView {
                 true
             });
 
-            // 消费循环
+            // 消费循环：同一时刻到达的多条消息合并成一次 UI 更新。
             while let Some(msg) = handle.recv().await {
+                let mut batch = Vec::with_capacity(16);
+                batch.push(msg);
+                while batch.len() < MAX_PUBSUB_BATCH {
+                    let Some(next) = handle.try_recv() else {
+                        break;
+                    };
+                    batch.push(next);
+                }
+
                 let still_alive = this
                     .update(cx, |view, cx| {
                         if view.subscribe_generation != generation {
                             return false;
                         }
-                        view.push_received_message(msg, cx);
+                        view.push_received_messages(batch, cx);
                         true
                     })
                     .ok()
@@ -346,5 +361,66 @@ impl RedisToolView {
         })
         .detach();
         true
+    }
+}
+
+/// 追加消息并按上限裁剪；返回是否有新增。抽成纯函数便于单测缓冲语义。
+fn append_received_messages(
+    buffer: &mut std::collections::VecDeque<PubSubMessage>,
+    messages: impl IntoIterator<Item = PubSubMessage>,
+    max_len: usize,
+) -> bool {
+    let mut appended = false;
+    for msg in messages {
+        buffer.push_back(msg);
+        appended = true;
+    }
+    if !appended {
+        return false;
+    }
+
+    while buffer.len() > max_len {
+        buffer.pop_front();
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::append_received_messages;
+    use crate::redis_pubsub::{PubSubMessage, PubSubMessageKind};
+
+    fn message(payload: &str) -> PubSubMessage {
+        PubSubMessage {
+            kind: PubSubMessageKind::Message,
+            channel: "example-channel".to_string(),
+            pattern: None,
+            payload: payload.to_string(),
+            received_at: chrono::Local::now(),
+        }
+    }
+
+    #[test]
+    fn batching_appends_in_order_and_drops_oldest_beyond_cap() {
+        let mut buffer = VecDeque::new();
+        assert!(!append_received_messages(&mut buffer, Vec::new(), 3));
+
+        assert!(append_received_messages(
+            &mut buffer,
+            vec![message("a"), message("b")],
+            3
+        ));
+        let payloads: Vec<_> = buffer.iter().map(|m| m.payload.as_str()).collect();
+        assert_eq!(payloads, ["a", "b"]);
+
+        assert!(append_received_messages(
+            &mut buffer,
+            vec![message("c"), message("d")],
+            3
+        ));
+        let payloads: Vec<_> = buffer.iter().map(|m| m.payload.as_str()).collect();
+        assert_eq!(payloads, ["b", "c", "d"]);
     }
 }

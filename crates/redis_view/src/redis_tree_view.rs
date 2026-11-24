@@ -224,6 +224,10 @@ pub struct RedisTreeView {
     search_tokens: HashMap<String, u64>,
     /// 数据库总键数（db_node_id -> total）
     db_total_key_counts: HashMap<String, i64>,
+    /// 已加载键数（库 / 命名空间节点 -> 子树内 Key 数量）。
+    /// 在 `rebuild_flat_entries` 中随结构重建一次性计算，渲染时直接读取，
+    /// 避免每个可见行每帧做一次子树 DFS。
+    key_counts: HashMap<String, i64>,
     /// 当前每个连接显示的数据库（connection_id -> db_index）
     selected_databases: HashMap<String, u8>,
     /// Redis 数据库信息缓存（connection_id -> db_index -> info）
@@ -292,6 +296,7 @@ impl RedisTreeView {
             search_keyword: String::new(),
             search_tokens: HashMap::new(),
             db_total_key_counts: HashMap::new(),
+            key_counts: HashMap::new(),
             selected_databases: HashMap::new(),
             database_infos: HashMap::new(),
             scan_cursors: HashMap::new(),
@@ -1610,6 +1615,31 @@ impl RedisTreeView {
                 &mut match_cache,
             );
         }
+
+        // 同趟重建键数缓存：所有结构变更都经过本函数，计数与 flat_entries 同源，
+        // 既避免渲染期对每个可见行做子树 DFS，也避免独立的缓存失效逻辑遗漏。
+        self.rebuild_key_counts();
+    }
+
+    /// 为所有库 / 命名空间节点重算已加载键数。
+    fn rebuild_key_counts(&mut self) {
+        self.key_counts.clear();
+        let node_ids: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.node_type,
+                    RedisNodeType::Database(_) | RedisNodeType::Namespace
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        for node_id in node_ids {
+            let count = self.count_loaded_keys(&node_id);
+            self.key_counts.insert(node_id, count);
+        }
     }
 
     /// 递归添加节点条目
@@ -2019,7 +2049,7 @@ impl RedisTreeView {
         let node_id_for_arrow = entry.node_id.clone();
         let loaded_count = match node.node_type {
             RedisNodeType::Database(_) | RedisNodeType::Namespace => {
-                Some(self.count_loaded_keys(&node_id))
+                Some(self.key_counts.get(&node_id).copied().unwrap_or(0))
             }
             _ => None,
         };

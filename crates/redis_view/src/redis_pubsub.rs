@@ -86,6 +86,11 @@ impl RedisPubSubHandle {
         self.msg_rx.recv().await
     }
 
+    /// 非阻塞取出已到达的消息,用于把同一时刻到达的一批消息合并成一次 UI 更新。
+    pub fn try_recv(&mut self) -> Option<PubSubMessage> {
+        self.msg_rx.try_recv().ok()
+    }
+
     /// 监听任务是否仍然存活。
     pub fn is_alive(&self) -> bool {
         !self.cmd_tx.is_closed()

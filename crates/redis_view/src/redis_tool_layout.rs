@@ -9,8 +9,8 @@ use crate::redis_tool_view::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
+    div, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable, Size,
@@ -519,13 +519,10 @@ fn render_received_messages(view: &RedisToolView, cx: &mut Context<RedisToolView
 
     // 表头
     let header = render_message_row_header(cx);
+    let message_count = view.received_messages.len();
 
-    // 消息列表(最新在底部)
-    let mut list = v_flex().w_full();
-    for msg in view.received_messages.iter() {
-        list = list.child(render_message_row(msg, cx));
-    }
-
+    // 消息列表(最新在底部)：虚拟化渲染，只构建可见行，
+    // 避免每帧为最多 1000 条消息全部建立元素。
     v_flex()
         .size_full()
         .min_h_0()
@@ -533,17 +530,39 @@ fn render_received_messages(view: &RedisToolView, cx: &mut Context<RedisToolView
         .child(header)
         .child(
             div()
-                .id("redis-pubsub-messages-scroll")
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
                 .border_1()
                 .border_color(cx.theme().border)
                 .rounded(px(4.0))
-                .child(list),
+                .child(
+                    uniform_list(
+                        "redis-pubsub-messages",
+                        message_count,
+                        cx.processor(
+                            move |this: &mut RedisToolView,
+                                  visible_range: std::ops::Range<usize>,
+                                  _window,
+                                  cx| {
+                                visible_range
+                                    .map(|index| render_message_row_at(this, index, cx))
+                                    .collect()
+                            },
+                        ),
+                    )
+                    .size_full(),
+                ),
         )
         .into_any_element()
+}
+
+/// 按索引渲染一条收到的消息；越界（渲染与缓冲变更交错）时返回空行。
+fn render_message_row_at(view: &RedisToolView, index: usize, cx: &App) -> AnyElement {
+    match view.received_messages.get(index) {
+        Some(msg) => render_message_row(msg, cx),
+        None => div().into_any_element(),
+    }
 }
 
 fn render_message_row_header(cx: &App) -> AnyElement {

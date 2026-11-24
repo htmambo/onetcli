@@ -2,7 +2,6 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey:
 use gpui::{AnyWindowHandle, App, Window};
 use rust_i18n::t;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 /// 全局初始化标记（只初始化一次）
 static VISIBILITY_INIT: OnceLock<()> = OnceLock::new();
@@ -59,13 +58,10 @@ mod system_hotkey {
     use crate::setting_tab::DEFAULT_SYSTEM_HOTKEY_MACOS;
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     use crate::setting_tab::DEFAULT_SYSTEM_HOTKEY_OTHER;
+    use futures::StreamExt;
     use gpui::{AppContext, AsyncApp, Keystroke, Window};
     use std::cell::RefCell;
-    use std::sync::{Mutex, OnceLock, mpsc};
-
-    // 100ms 是权衡唤醒开销与热键响应延迟的经验值：人眼对窗口切换的延迟
-    // 感知阈值约 150ms，100ms 内无感；同时主线程每秒唤醒次数从 60+ 降到 10。
-    const HOTKEY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+    use std::sync::{Mutex, OnceLock};
 
     thread_local! {
         static HOTKEY_MANAGER: RefCell<Option<GlobalHotKeyManager>> = const { RefCell::new(None) };
@@ -73,7 +69,8 @@ mod system_hotkey {
 
     static TOGGLE_HOTKEY: OnceLock<Mutex<Option<HotKey>>> = OnceLock::new();
     static TOGGLE_HOTKEY_ID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
-    static TOGGLE_REQUEST_TX: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+    static TOGGLE_REQUEST_TX: OnceLock<futures::channel::mpsc::UnboundedSender<()>> =
+        OnceLock::new();
     static REGISTERED: OnceLock<()> = OnceLock::new();
 
     pub fn register(cx: &mut App) {
@@ -139,7 +136,9 @@ mod system_hotkey {
 
         if should_dispatch_hotkey_event(event.id, registered_id, event.state) {
             if let Some(tx) = TOGGLE_REQUEST_TX.get() {
-                if let Err(err) = tx.send(()) {
+                // futures 的 UnboundedSender::unbounded_send 只借用 &self，
+                // 适合从 OnceLock 的只读引用直接投递。
+                if let Err(err) = tx.unbounded_send(()) {
                     tracing::warn!(
                         "{}",
                         t!("Hotkey.event_dispatch_failed", err = format!("{err}"))
@@ -281,7 +280,7 @@ mod system_hotkey {
             return;
         }
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
         if TOGGLE_REQUEST_TX.set(tx).is_err() {
             return;
         }
@@ -289,18 +288,17 @@ mod system_hotkey {
         cx.spawn(move |cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                loop {
-                    cx.background_executor().timer(HOTKEY_POLL_INTERVAL).await;
-
-                    while rx.try_recv().is_ok() {
-                        if let Err(err) = toggle_main_window(&mut cx) {
-                            tracing::warn!(
-                                "{}",
-                                t!("Hotkey.handle_shortcut_failed", err = format!("{err:?}"))
-                            );
-                        }
+                // 事件驱动：空闲时不再每 100ms 唤醒前台执行器。
+                // 生产者是 global-hotkey 的 OS 回调线程，sender drop 时循环自然退出。
+                while let Some(()) = rx.next().await {
+                    if let Err(err) = toggle_main_window(&mut cx) {
+                        tracing::warn!(
+                            "{}",
+                            t!("Hotkey.handle_shortcut_failed", err = format!("{err:?}"))
+                        );
                     }
                 }
+                tracing::debug!("hotkey dispatcher stopped: request channel closed");
             }
         })
         .detach();

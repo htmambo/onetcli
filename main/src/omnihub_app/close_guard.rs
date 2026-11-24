@@ -107,6 +107,8 @@ fn force_close_tabs_then_quit(
                 cx.quit();
             } else {
                 tracing::warn!("{}", t!("CloseGuard.some_tabs_failed"));
+                // 强制关闭失败、应用继续运行：恢复正常后台保存。
+                one_core::tab_persistence::resume_tab_state_saves();
                 guard.borrow_mut().cancel_force_close();
             }
         });
@@ -191,6 +193,9 @@ fn open_app_close_dialog(
                     .cancel_text(t!("Common.cancel")),
             )
             .on_ok(move |_, _window, cx| {
+                // 即将强制关闭全部标签：挂起后台保存，否则 5s/30s 写者会在
+                // 标签清空后把空状态写盘并删掉刚保存的恢复快照。
+                one_core::tab_persistence::suspend_tab_state_saves();
                 guard_for_ok.borrow_mut().begin_force_close();
                 force_close_tabs_then_quit(
                     window_handle,
@@ -201,10 +206,39 @@ fn open_app_close_dialog(
                 true
             })
             .on_cancel(move |_, _window, _cx| {
+                // 用户取消关闭：恢复正常后台保存。
+                one_core::tab_persistence::resume_tab_state_saves();
                 guard_for_cancel.borrow_mut().cancel_prompt();
                 true
             })
     });
+}
+
+/// 退出前同步落盘最新标签状态。
+///
+/// 后台保存是 fire-and-forget，进程退出时可能来不及完成；这里用同一条
+/// 带序号/写锁的同步写盘路径做最终 flush，保证磁盘上是最后的状态。
+fn flush_tab_state(tab_container: &Entity<TabContainer>, cx: &mut App) {
+    let state = with_recovery_snapshot_overrides(
+        cx,
+        None,
+        Some(WINDOW_CLOSE_TERMINAL_RECOVERY_MAX_CHARS),
+        |cx| tab_container.read(cx).dump(cx),
+    );
+    match save_tab_state(&state) {
+        Ok(()) => {
+            tracing::info!(
+                "{}",
+                t!("CloseGuard.save_state_ok", count = state.tabs.len())
+            );
+        }
+        Err(err) => {
+            tracing::error!(
+                "{}",
+                t!("CloseGuard.save_state_failed", error = format!("{err:?}"))
+            );
+        }
+    }
 }
 
 pub(super) fn request_main_window_close(window: &mut Window, cx: &mut App) -> bool {
@@ -225,27 +259,17 @@ pub(super) fn request_main_window_close(window: &mut Window, cx: &mut App) -> bo
         .on_close_requested(!running_states.is_empty());
 
     match decision {
-        AppCloseDecision::Allow | AppCloseDecision::ForceClose => true,
+        AppCloseDecision::Allow => {
+            flush_tab_state(&tab_container, cx);
+            true
+        }
+        // ForceClose 发生在「强制关闭标签」之后：此时容器里已没有可恢复标签，
+        // 再 dump 会覆盖 Prompt 阶段保存好的恢复快照，因此不 flush。
+        AppCloseDecision::ForceClose => true,
         AppCloseDecision::Ignore => false,
         AppCloseDecision::Prompt => {
             tracing::info!("{}", t!("CloseGuard.prepare_prompt"));
-            let state = with_recovery_snapshot_overrides(
-                cx,
-                None,
-                Some(WINDOW_CLOSE_TERMINAL_RECOVERY_MAX_CHARS),
-                |cx| tab_container.read(cx).dump(cx),
-            );
-            if let Err(err) = save_tab_state(&state) {
-                tracing::error!(
-                    "{}",
-                    t!("CloseGuard.save_state_failed", error = format!("{err:?}"))
-                );
-            } else {
-                tracing::info!(
-                    "{}",
-                    t!("CloseGuard.save_state_ok", count = state.tabs.len())
-                );
-            }
+            flush_tab_state(&tab_container, cx);
             AppSettings::save_global(cx);
 
             open_app_close_dialog(window, tab_container, running_states, guard, cx);
@@ -271,7 +295,17 @@ pub(super) fn request_app_close_without_window(cx: &mut App) -> bool {
         .on_close_requested_without_ui(!running_states.is_empty());
 
     match decision {
-        AppCloseDecision::Allow | AppCloseDecision::ForceClose => true,
+        AppCloseDecision::Allow => {
+            if let Some(container) = cx
+                .try_global::<GlobalTabContainer>()
+                .map(|state| state.tab_container.clone())
+            {
+                flush_tab_state(&container, cx);
+            }
+            true
+        }
+        // 同窗口关闭路径：ForceClose 不覆盖 Prompt 阶段已保存的恢复快照。
+        AppCloseDecision::ForceClose => true,
         AppCloseDecision::Ignore => false,
         AppCloseDecision::Prompt => {
             tracing::warn!(

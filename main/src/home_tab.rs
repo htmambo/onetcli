@@ -58,8 +58,7 @@ use terminal_view::{SshFormWindow, SshFormWindowConfig};
 
 use crate::auth::AuthService;
 use crate::connection_restore::{
-    ResolvedConnectionRestoreItem, load_pending_connection_restore_snapshot,
-    open_connection_restore_dialog, resolve_restore_items,
+    ResolvedConnectionRestoreItem, open_connection_restore_dialog, resolve_restore_items,
 };
 use crate::home::home_connection_quick_open::ConnectionQuickOpenDelegate;
 use crate::home::home_strategy::build_connection_open_strategy;
@@ -73,15 +72,20 @@ use one_core::connection_restore::{ConnectionRestoreKind, ConnectionRestoreSnaps
 
 actions!(home_tab, [OpenConnectionQuickOpen, NewConnectionShortcut]);
 
-fn pending_connection_restore_snapshot(
+/// 应用启动恢复开关：关闭时清理磁盘上的待恢复快照。
+///
+/// 快照本身由启动路径从已解析的 `tab_state.json` 生成并传入，
+/// 这里不再读盘。
+fn apply_restore_snapshot_gate(
     settings: &AppSettings,
+    snapshot: Option<ConnectionRestoreSnapshot>,
 ) -> Option<ConnectionRestoreSnapshot> {
     if !settings.restore_connections_on_startup {
         crate::connection_restore::clear_pending_connection_restore_snapshot();
         return None;
     }
 
-    load_pending_connection_restore_snapshot()
+    snapshot
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,12 +605,18 @@ pub struct HomePage {
     connections_loaded: bool,
     /// 恢复提示是否已经弹出
     connection_restore_prompt_opened: bool,
+    /// 连接恢复条目的 PTY 探测是否在后台进行中
+    connection_restore_probe_pending: bool,
+    /// 后台探测完成的条目；下一次 render 拿到 window 后据此打开对话框
+    connection_restore_probed_items: Option<Vec<ResolvedConnectionRestoreItem>>,
     /// 首页内容滚动位置
     scroll_handle: ScrollHandle,
     /// 启动恢复主密钥失败后，在首帧延迟弹出解锁对话框。
     master_key_unlock_prompt_pending: bool,
     /// 防止主密钥对话框被启动提示和用户点击重复打开。
     master_key_dialog_open: bool,
+    /// 启动期主密钥恢复仍在后台进行；此间不加载连接，避免误判为「已锁定」。
+    master_key_restore_pending: bool,
     /// 端口转发运行时（本地/动态 SOCKS 隧道）
     port_forwarding_runtime: std::sync::Arc<tokio::sync::Mutex<PortForwardingRuntime>>,
 }
@@ -615,6 +625,7 @@ impl HomePage {
     pub fn new(
         tab_container: Entity<TabContainer>,
         window: &mut Window,
+        pending_restore_snapshot: Option<ConnectionRestoreSnapshot>,
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = AppSettings::global(cx).clone();
@@ -679,14 +690,20 @@ impl HomePage {
             current_user: None,
             logging_in: false,
             auth_error: None,
-            pending_connection_restore_snapshot: pending_connection_restore_snapshot(&settings),
+            pending_connection_restore_snapshot: apply_restore_snapshot_gate(
+                &settings,
+                pending_restore_snapshot,
+            ),
             saved_active_tab_index: None,
             workspaces_loaded: false,
             connections_loaded: false,
             connection_restore_prompt_opened: false,
+            connection_restore_probe_pending: false,
+            connection_restore_probed_items: None,
             scroll_handle: ScrollHandle::new(),
             master_key_unlock_prompt_pending: false,
             master_key_dialog_open: false,
+            master_key_restore_pending: true,
             port_forwarding_runtime: std::sync::Arc::new(tokio::sync::Mutex::new(
                 PortForwardingRuntime::new(),
             )),
@@ -695,20 +712,36 @@ impl HomePage {
         // 异步加载工作区
         page.load_workspaces(cx);
 
-        // 尝试从存储后端恢复主密钥
-        let key_restored = crypto::try_restore_master_key();
-        if key_restored {
-            tracing::info!("{}", t!("HomeSession.master_key_restored"));
-        } else if crypto::has_repo_password_set() {
-            // 有验证文件但恢复失败，提示用户需要重新输入密钥
-            tracing::warn!("{}", t!("HomeSession.master_key_restore_failed"));
-            page.master_key_unlock_prompt_pending = true;
-        } else {
-            tracing::info!("{}", t!("HomeSession.first_use_setup_master_key"));
-        }
+        // 主密钥恢复包含 Keychain/DPAPI 读取与 Argon2id 派生（约百毫秒级），
+        // 放到后台执行，避免阻塞首帧；连接列表在恢复完成后统一加载。
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let key_restored = smol::unblock(crypto::try_restore_master_key).await;
+            _ = this.update(cx, |this, cx| {
+                this.master_key_restore_pending = false;
 
-        // 在恢复主密钥后再加载连接，避免解密阶段出现空密码
-        page.load_connections(cx);
+                if key_restored {
+                    tracing::info!("{}", t!("HomeSession.master_key_restored"));
+                } else if crypto::has_repo_password_set() {
+                    // 有验证文件但恢复失败，提示用户需要重新输入密钥
+                    tracing::warn!("{}", t!("HomeSession.master_key_restore_failed"));
+                    this.master_key_unlock_prompt_pending = true;
+                } else {
+                    tracing::info!("{}", t!("HomeSession.first_use_setup_master_key"));
+                }
+
+                // 在恢复主密钥后再加载连接，避免解密阶段出现空密码
+                this.load_connections(cx);
+
+                // 会话恢复可能早于密钥恢复完成而跳过自动同步，这里补一次；
+                // 反方向（会话恢复晚于密钥恢复）由 try_restore_session 自己判断。
+                if key_restored && this.current_user.is_some() {
+                    this.trigger_sync(cx);
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
 
         // 尝试恢复登录会话
         page.try_restore_session(cx);
@@ -828,6 +861,11 @@ impl HomePage {
     }
 
     fn load_connections(&mut self, cx: &mut Context<Self>) {
+        // 主密钥仍在后台恢复：此时「无密钥」不代表锁定，等恢复完成后再统一加载。
+        if self.master_key_restore_pending {
+            return;
+        }
+
         if self.saved_connections_locked() {
             tracing::warn!("{}", t!("HomeSession.master_key_locked_postpone_load"));
             self.connections.clear();
@@ -901,32 +939,57 @@ impl HomePage {
             return;
         };
 
-        let mut resolved_items =
-            resolve_restore_items(&snapshot, &self.connections, &self.workspaces);
-        crate::connection_restore::probe_pty_sessions(&mut resolved_items);
-        if resolved_items.is_empty() {
-            // 避免在 render 阶段直接清理状态，延后到窗口事件循环中执行。
+        // 后台探测完成：拿到 window 后统一决策（空条目跳过，否则打开恢复对话框）。
+        if let Some(items) = self.connection_restore_probed_items.take() {
             self.connection_restore_prompt_opened = true;
             let home_page = cx.entity();
             window.defer(cx, move |window, cx| {
-                let _ = home_page.update(cx, |home, cx| {
-                    home.skip_pending_connection_restore(window, cx);
-                });
+                if items.is_empty() {
+                    // 避免在 render 阶段直接清理状态，延后到窗口事件循环中执行。
+                    let _ = home_page.update(cx, |home, cx| {
+                        home.skip_pending_connection_restore(window, cx);
+                    });
+                } else {
+                    open_connection_restore_dialog(home_page, items, window, cx);
+                }
             });
             return;
         }
 
-        self.connection_restore_prompt_opened = true;
-        let home_page = cx.entity();
-        window.defer(cx, move |window, cx| {
-            open_connection_restore_dialog(home_page, resolved_items, window, cx);
-        });
+        if self.connection_restore_probe_pending {
+            return;
+        }
+
+        // PTY 探测包含 socket 连接（最多 3s 重试）与逐会话 500ms 轮询，
+        // 放到后台执行，避免首帧渲染被阻塞。
+        self.connection_restore_probe_pending = true;
+        let mut resolved_items =
+            resolve_restore_items(&snapshot, &self.connections, &self.workspaces);
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let items = smol::unblock(move || {
+                crate::connection_restore::probe_pty_sessions(&mut resolved_items);
+                resolved_items
+            })
+            .await;
+            _ = this.update(cx, |this, cx| {
+                this.connection_restore_probe_pending = false;
+                // 恢复流程已被清理（用户已跳过/已恢复）时，丢弃迟到的探测结果。
+                if this.pending_connection_restore_snapshot.is_none() {
+                    return;
+                }
+                this.connection_restore_probed_items = Some(items);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 仅清理连接恢复快照状态，不涉及标签页操作
     fn clear_connection_restore_state(&mut self) {
         self.pending_connection_restore_snapshot = None;
         self.connection_restore_prompt_opened = false;
+        self.connection_restore_probe_pending = false;
+        self.connection_restore_probed_items = None;
         crate::connection_restore::clear_pending_connection_restore_snapshot();
     }
 
@@ -936,7 +999,7 @@ impl HomePage {
         cx: &mut Context<Self>,
     ) {
         if let Some(ref snapshot) = self.pending_connection_restore_snapshot {
-            self.kill_skipped_pty_sessions(snapshot, None);
+            self.kill_skipped_pty_sessions(snapshot, None, cx);
         }
         self.clear_connection_restore_state();
 
@@ -973,7 +1036,7 @@ impl HomePage {
             .cloned()
             .collect::<HashSet<_>>();
 
-        self.kill_skipped_pty_sessions(&snapshot, Some(&selected_snapshot_ids));
+        self.kill_skipped_pty_sessions(&snapshot, Some(&selected_snapshot_ids), cx);
 
         let resolved_items = resolve_restore_items(&snapshot, &self.connections, &self.workspaces);
 
@@ -994,6 +1057,7 @@ impl HomePage {
         &self,
         snapshot: &one_core::connection_restore::ConnectionRestoreSnapshot,
         selected_ids: Option<&std::collections::HashSet<String>>,
+        cx: &App,
     ) {
         use one_core::connection_restore::ConnectionRestoreKind;
         let session_ids: Vec<String> = snapshot
@@ -1004,7 +1068,12 @@ impl HomePage {
             .filter_map(|item| item.local_terminal.as_ref()?.pty_session_id.clone())
             .collect();
         if !session_ids.is_empty() {
-            terminal::kill_detached_sessions(session_ids);
+            // 清理请求需要连接 PTY host（最多 3s 重试），放到后台；失败仍按原语义忽略。
+            cx.background_executor()
+                .spawn(async move {
+                    smol::unblock(move || terminal::kill_detached_sessions(session_ids)).await;
+                })
+                .detach();
         }
     }
 

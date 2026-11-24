@@ -23,7 +23,7 @@ use one_core::gpui_tokio::Tokio;
 use one_core::storage::ActiveConnections;
 use one_core::storage::models::{ProxyType as StorageProxyType, SshAuthMethod, StoredConnection};
 use rust_i18n::t;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -1240,6 +1240,25 @@ async fn load_ssh_history(config: SshConnectConfig) -> anyhow::Result<Vec<String
     )))
 }
 
+/// 本地终端系统侧 CWD 读取的最小间隔。
+///
+/// 渲染路径每帧都会调用 `latest_working_dir()`：macOS 上是读取 shell 集成
+/// 写入的跟踪文件，Linux 上是 `readlink(/proc/<pid>/cwd)`，都属于 syscall。
+/// CWD 变化对 UI 只要求数百毫秒的敏感度，因此按此间隔缓存系统读取结果，
+/// 未过期时渲染只读内存。
+const LOCAL_CWD_REFRESH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// `latest_working_dir()` 的系统读取缓存。
+struct LocalCwdCache {
+    read_at: Instant,
+    value: Option<String>,
+}
+
+/// CWD 缓存是否仍然新鲜（抽出纯函数便于单测）。
+fn is_local_cwd_cache_fresh(read_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(read_at) < LOCAL_CWD_REFRESH_INTERVAL
+}
+
 /// 终端模型 Entity
 ///
 /// 负责管理终端的核心状态，包括：
@@ -1261,6 +1280,8 @@ pub struct Terminal {
     local_shell_pid: Option<u32>,
     /// 本地终端的工作目录跟踪文件
     local_cwd_file: Option<std::path::PathBuf>,
+    /// 本地终端 CWD 的系统读取缓存（避免渲染路径每帧读盘）
+    local_cwd_cache: RefCell<Option<LocalCwdCache>>,
     /// macOS 本地 shell 启动阶段会短暂拉起辅助子进程；待首次稳定后再启用关闭拦截。
     #[cfg(target_os = "macos")]
     local_process_tree_settled: Cell<bool>,
@@ -1414,6 +1435,7 @@ impl Terminal {
             current_working_dir: None,
             local_shell_pid: None,
             local_cwd_file: None,
+            local_cwd_cache: RefCell::new(None),
             #[cfg(target_os = "macos")]
             local_process_tree_settled: Cell::new(true),
             child_exited: None,
@@ -1535,6 +1557,7 @@ impl Terminal {
             current_working_dir: working_dir,
             local_shell_pid,
             local_cwd_file,
+            local_cwd_cache: RefCell::new(None),
             #[cfg(target_os = "macos")]
             local_process_tree_settled: Cell::new(false),
             child_exited: None,
@@ -1638,6 +1661,7 @@ impl Terminal {
             current_working_dir: initial_working_dir,
             local_shell_pid,
             local_cwd_file,
+            local_cwd_cache: RefCell::new(None),
             #[cfg(target_os = "macos")]
             local_process_tree_settled: Cell::new(false),
             child_exited: None,
@@ -1735,6 +1759,7 @@ impl Terminal {
             current_working_dir: config.working_dir,
             local_shell_pid,
             local_cwd_file,
+            local_cwd_cache: RefCell::new(None),
             #[cfg(target_os = "macos")]
             local_process_tree_settled: Cell::new(false),
             child_exited: None,
@@ -1937,6 +1962,7 @@ impl Terminal {
             current_working_dir: initial_working_dir,
             local_shell_pid: None,
             local_cwd_file: None,
+            local_cwd_cache: RefCell::new(None),
             #[cfg(target_os = "macos")]
             local_process_tree_settled: Cell::new(true),
             child_exited: None,
@@ -2027,6 +2053,8 @@ impl Terminal {
         *self.term.lock() = new_term;
         self.title.clear();
         self.current_working_dir = None;
+        // 重置后系统侧 CWD 可能已变化，丢弃缓存避免最多 300ms 的旧值残留。
+        self.local_cwd_cache.get_mut().take();
         self.child_exited = None;
     }
 
@@ -2486,6 +2514,9 @@ impl Terminal {
                 // 剪贴板加载由 TerminalView 处理
             }
             TerminalEvent::WorkingDirChanged(path) => {
+                // OSC 7 是「目录刚刚变化」的强信号：丢弃系统读取缓存，
+                // 避免 latest_working_dir() 在 300ms 窗口内返回旧值。
+                self.local_cwd_cache.get_mut().take();
                 self.current_working_dir = Some(path.clone());
                 cx.emit(TerminalModelEvent::WorkingDirChanged(path));
             }
@@ -2565,8 +2596,10 @@ impl Terminal {
         self.current_working_dir.as_deref()
     }
 
-    /// 获取最新工作目录。
-    pub fn latest_working_dir(&self) -> Option<String> {
+    /// 从系统侧读取工作目录（Linux: `/proc/<pid>/cwd`，macOS/Windows: 跟踪文件）。
+    ///
+    /// 每次调用都是一次 syscall；不要直接放进渲染路径，见 `latest_working_dir`。
+    fn read_local_working_dir_fresh(&self) -> Option<String> {
         if let Some(pid) = self.local_shell_pid {
             if let Some(path) = read_local_working_dir_from_pid(pid) {
                 return Some(path);
@@ -2579,7 +2612,37 @@ impl Terminal {
             }
         }
 
-        self.current_working_dir.clone()
+        None
+    }
+
+    /// 获取最新工作目录。
+    ///
+    /// 渲染路径每帧都会调用本方法，因此系统侧读取按 `LOCAL_CWD_REFRESH_INTERVAL`
+    /// 缓存；缓存只保存“系统读到的值”，未命中时仍回退到 `current_working_dir`
+    /// （由 OSC 7 / prompt 事件维护），SSH 终端没有 pid/跟踪文件时保持零 syscall。
+    pub fn latest_working_dir(&self) -> Option<String> {
+        let now = Instant::now();
+        let cached = {
+            let cache = self.local_cwd_cache.borrow();
+            cache.as_ref().and_then(|cache| {
+                is_local_cwd_cache_fresh(cache.read_at, now).then(|| cache.value.clone())
+            })
+        };
+
+        let value = match cached {
+            Some(value) => value,
+            None => {
+                let value = self.read_local_working_dir_fresh();
+                // read_at 在 syscall 完成后采样，避免把读取耗时算进 TTL。
+                *self.local_cwd_cache.borrow_mut() = Some(LocalCwdCache {
+                    read_at: Instant::now(),
+                    value: value.clone(),
+                });
+                value
+            }
+        };
+
+        value.or_else(|| self.current_working_dir.clone())
     }
 
     /// 获取 hosted 本地 PTY 的 session id（如果有）。
@@ -3105,8 +3168,8 @@ mod tests {
     use super::{
         ConnectionState, SshProcessState, Terminal, TerminalConnectionKind,
         apply_term_escape_sequence, build_cd_command, build_ssh_base_init_commands,
-        build_ssh_init_commands, format_connection_error, is_osc_palette_line,
-        resolve_default_windows_shell_from_env, resolve_local_working_dir,
+        build_ssh_init_commands, format_connection_error, is_local_cwd_cache_fresh,
+        is_osc_palette_line, resolve_default_windows_shell_from_env, resolve_local_working_dir,
         sanitize_recovery_content, shell_escape_arg, should_report_ssh_running_processes,
     };
     use crate::history::{
@@ -3117,7 +3180,7 @@ mod tests {
     use alacritty_terminal::index::{Column, Line};
     use alacritty_terminal::vte::ansi::{NamedColor, Processor, Rgb, StdSyncHandler};
     use anyhow::anyhow;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::fs;
     use tokio::sync::mpsc::unbounded_channel;
@@ -3159,6 +3222,20 @@ mod tests {
             dirs::home_dir(),
             resolve_local_working_dir(Some("  ".to_string()))
         );
+    }
+
+    #[test]
+    fn local_cwd_cache_expires_after_refresh_interval() {
+        let now = std::time::Instant::now();
+        assert!(is_local_cwd_cache_fresh(now, now));
+        assert!(is_local_cwd_cache_fresh(
+            now,
+            now + std::time::Duration::from_millis(299)
+        ));
+        assert!(!is_local_cwd_cache_fresh(
+            now,
+            now + std::time::Duration::from_millis(300)
+        ));
     }
 
     #[test]
@@ -3473,6 +3550,7 @@ mod tests {
             current_working_dir: Some("/tmp/project".to_string()),
             local_shell_pid: None,
             local_cwd_file: None,
+            local_cwd_cache: RefCell::new(None),
             #[cfg(target_os = "macos")]
             local_process_tree_settled: Cell::new(false),
             child_exited: Some(255),

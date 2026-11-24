@@ -894,8 +894,9 @@ impl EditorTableDelegate {
         self.visible_column_indices.clear();
 
         let row_count = rows.len();
+        // 只保留一份快照克隆：原表用于回滚，当前表直接接管传入的数据。
         self.original_rows = rows.clone();
-        self.rows = rows.clone();
+        self.rows = rows;
         self.rowids = rowids.clone();
         self.original_rowids = rowids;
         self.row_index_map = (0..row_count).map(|i| (i, i)).collect();

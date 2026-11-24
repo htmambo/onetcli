@@ -1042,3 +1042,66 @@ pub trait CachedDatabaseOps {
 
 // 为所有实现 DatabasePlugin 的类型自动实现 CachedDatabaseOps
 impl<T: crate::plugin::DatabasePlugin + ?Sized> CachedDatabaseOps for T {}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    /// 与节点缓存落盘格式一致（`crate::cache::CachedNode` 为私有结构）。
+    #[derive(serde::Serialize)]
+    struct CacheTimestamp {
+        cached_at: SystemTime,
+        ttl_millis: u64,
+    }
+
+    fn write_cache_file(
+        dir: &Path,
+        name: &str,
+        cached_at: SystemTime,
+        ttl: Duration,
+    ) -> (PathBuf, String) {
+        let path = dir.join(name);
+        let json = serde_json::to_string(&CacheTimestamp {
+            cached_at,
+            ttl_millis: ttl.as_millis() as u64,
+        })
+        .expect("序列化缓存时间戳");
+        std::fs::write(&path, json.as_str()).expect("写入缓存文件");
+        (path, json)
+    }
+
+    /// 清理循环此前从未真正运行过，用一条显式用例钉住「只删过期、保留有效」。
+    #[test]
+    fn cleanup_removes_only_expired_cache_files() {
+        let dir = tempfile::tempdir().expect("创建临时缓存目录");
+        let (expired, expired_json) = write_cache_file(
+            dir.path(),
+            "expired.json",
+            SystemTime::UNIX_EPOCH,
+            Duration::from_secs(60),
+        );
+        // 钉住分支选择：若将来 CachedEntry 变宽松、能解析这份 JSON，
+        // 测试会走错分支而静默失效。
+        assert!(
+            serde_json::from_str::<crate::metadata_cache::CachedEntry>(&expired_json).is_err(),
+            "测试文件必须走 CacheTimestamp fallback 分支"
+        );
+        let (fresh, _) = write_cache_file(
+            dir.path(),
+            "fresh.json",
+            SystemTime::now(),
+            Duration::from_secs(3600),
+        );
+
+        let mut removed = 0usize;
+        GlobalNodeCache::cleanup_dir_recursive_sync(dir.path(), &mut removed)
+            .expect("清理过期缓存");
+
+        assert_eq!(removed, 1, "只应删除 1 个过期文件");
+        assert!(!expired.exists(), "过期缓存应被删除");
+        assert!(fresh.exists(), "未过期缓存必须保留");
+    }
+}

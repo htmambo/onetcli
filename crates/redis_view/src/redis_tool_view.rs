@@ -25,6 +25,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub(crate) const AUTO_REFRESH_SECONDS: u64 = 5;
 const MAX_CHART_SAMPLES: usize = 60;
 pub(crate) const MAX_RECEIVED_MESSAGES: usize = 1000;
+/// 单次 UI 更新最多合并多少条 Pub/Sub 消息，避免一次更新占用 UI 线程过久。
+pub(crate) const MAX_PUBSUB_BATCH: usize = 512;
 
 #[derive(Clone, Debug)]
 pub(crate) enum LoadState {

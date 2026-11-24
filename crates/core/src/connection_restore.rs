@@ -183,22 +183,39 @@ fn get_connection_restore_path() -> Result<PathBuf> {
     Ok(config_dir.join(CONNECTION_RESTORE_STATE_FILE))
 }
 
+/// 连接恢复快照文件路径（供 `tab_persistence` 统一构建写盘负载）。
+pub fn connection_restore_path() -> Result<PathBuf> {
+    get_connection_restore_path()
+}
+
+/// 序列化连接恢复快照；空快照返回 `None`（对应“删除文件”语义）。
+///
+/// 抽出来供 `tab_persistence` 在后台线程构建写盘负载时复用，
+/// 避免同一份快照被序列化两次。
+pub fn serialize_connection_restore_snapshot(
+    snapshot: &ConnectionRestoreSnapshot,
+) -> Result<Option<String>> {
+    if snapshot.items.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string_pretty(snapshot)?))
+}
+
 fn save_connection_restore_snapshot_to_path(
     snapshot: &ConnectionRestoreSnapshot,
     path: &Path,
 ) -> Result<()> {
-    if snapshot.items.is_empty() {
+    let Some(json) = serialize_connection_restore_snapshot(snapshot)? else {
         if path.exists() {
             std::fs::remove_file(path)?;
         }
         return Ok(());
-    }
+    };
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let json = serde_json::to_string_pretty(snapshot)?;
     std::fs::write(path, json)?;
     Ok(())
 }
@@ -240,7 +257,9 @@ pub fn clear_connection_restore_snapshot() -> Result<()> {
 }
 
 pub fn restore_payload_from_tab_data(data: &Value) -> Option<ConnectionRestorePayload> {
-    serde_json::from_value::<ConnectionRestorePayload>(data.clone())
+    // 直接用借用版 `&Value` 反序列化（serde_json 已实现该 Deserializer），
+    // 避免每个 tab 克隆一份 `data`（其中可能包含终端回滚正文）。
+    ConnectionRestorePayload::deserialize(data)
         .ok()
         .filter(ConnectionRestorePayload::is_valid)
         .or_else(|| {

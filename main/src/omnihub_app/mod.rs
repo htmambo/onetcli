@@ -62,7 +62,7 @@ use one_core::storage::ActiveConnections;
 use one_core::tab_container::{
     TabContainer, TabContainerEvent, TabContainerState, TabContentRegistry, TabItem,
 };
-use one_core::tab_persistence::{save_tab_state, schedule_save};
+use one_core::tab_persistence::{save_tab_state, schedule_save, spawn_save_tab_state};
 use one_core::utils::debouncer::Debouncer;
 use rust_i18n::t;
 use terminal_view::with_recovery_snapshot_overrides;
@@ -193,9 +193,10 @@ pub fn init(cx: &mut App) -> AppSettings {
         global_provider_state.set_cloud_client(auth_service.cloud_client());
     }
     db::init_cache(cx);
-    // 启动后台磁盘缓存清理任务
+    // 启动后台磁盘缓存清理任务。
+    // 必须 detach：GPUI 的 Task 在 drop 时立即取消，`let _ =` 会让清理循环永不运行。
     if let Some(cache) = cx.try_global::<db::GlobalNodeCache>() {
-        let _ = cache.start_cleanup_task(cx);
+        cache.start_cleanup_task(cx).detach();
     }
     terminal_view::init(cx);
     redis_view::init(cx);
@@ -334,7 +335,7 @@ pub fn init(cx: &mut App) -> AppSettings {
 pub struct OmniHubApp {
     tab_container: Entity<TabContainer>,
     last_layout_state: Option<TabContainerState>,
-    last_background_recovery_state: Option<TabContainerState>,
+    last_background_recovery_state: Option<Arc<TabContainerState>>,
     _save_layout_task: Option<Task<()>>,
     _background_recovery_task: Option<Task<()>>,
     pending_window_bounds: Option<SavedWindowBounds>,
@@ -410,26 +411,32 @@ impl OmniHubApp {
 
         let registry = cx.global::<TabContentRegistry>().clone();
 
-        let saved_active_index = match load_startup_tabs_without_connection_restore(
-            &tab_container,
-            &registry,
-            window,
-            cx,
-        ) {
-            Ok(active_index) => {
-                tracing::info!("Tab layout loaded successfully");
-                Some(active_index)
-            }
-            Err(err) => {
-                tracing::error!("Failed to load tab layout: {:?}", err);
-                None
-            }
-        };
+        let (saved_active_index, pending_restore_snapshot) =
+            match load_startup_tabs_without_connection_restore(
+                &tab_container,
+                &registry,
+                window,
+                cx,
+            ) {
+                Ok(restore) => {
+                    tracing::info!("Tab layout loaded successfully");
+                    (Some(restore.active_index), restore.pending_snapshot)
+                }
+                Err(err) => {
+                    tracing::error!("Failed to load tab layout: {:?}", err);
+                    // tab_state 解析失败时仍尝试仅凭连接恢复文件弹出提示（与原行为一致）。
+                    (
+                        None,
+                        crate::connection_restore::pending_snapshot_from_restore_file(),
+                    )
+                }
+            };
         let restored_tab_count = tab_container.read(cx).tabs().len();
         let has_restored_tabs = restored_tab_count > 0;
         // Set HomePage as the pinned tab (always visible, not scrollable)
         // 先创建 HomePage 以获取待恢复连接快照
-        let home_page = cx.new(|cx| HomePage::new(tab_container.clone(), window, cx));
+        let home_page =
+            cx.new(|cx| HomePage::new(tab_container.clone(), window, pending_restore_snapshot, cx));
         let has_pending_restore = home_page.read(cx).has_pending_connection_restore_snapshot();
         // 将恢复标签时保存的原始活动标签索引存入 HomePage，供跳过恢复时使用
         let _ = home_page.update(cx, |home, _| {
@@ -589,12 +596,22 @@ impl OmniHubApp {
         this
     }
 
-    fn save_layout(&mut self, cx: &mut App) {
-        self._save_layout_task = Some(schedule_save(
+    fn save_layout(&mut self, cx: &mut Context<Self>) {
+        let debounce = schedule_save(
             self.tab_container.clone(),
-            &mut self.last_layout_state,
+            self.last_layout_state.clone(),
             cx,
-        ));
+        );
+        // 外层 Task 被新的布局变化替换时会 drop `debounce`，从而重置 5s 计时。
+        self._save_layout_task = Some(cx.spawn(async move |this, cx| {
+            let Some(saved_state) = debounce.await else {
+                return;
+            };
+            // 记住本次已保存状态，后续 5s 防抖在布局未变时可直接跳过。
+            _ = this.update(cx, |this, _cx| {
+                this.last_layout_state = Some(saved_state);
+            });
+        }));
     }
 
     fn ensure_background_recovery_loop(&mut self, cx: &mut Context<Self>) {
@@ -623,25 +640,27 @@ impl OmniHubApp {
     }
 
     fn save_background_recovery_state(&mut self, cx: &mut Context<Self>) {
-        let state = with_recovery_snapshot_overrides(
+        // 关闭确认框已确认后容器会被强制清空，此后不再后台保存，
+        // 避免空状态覆盖关闭前落盘的恢复快照。
+        if one_core::tab_persistence::tab_state_saves_suspended() {
+            return;
+        }
+
+        let state = Arc::new(with_recovery_snapshot_overrides(
             cx,
             Some(BACKGROUND_TERMINAL_RECOVERY_SCROLLBACK_LINES),
             Some(BACKGROUND_TERMINAL_RECOVERY_MAX_CHARS),
             |cx| self.tab_container.read(cx).dump(cx),
-        );
+        ));
 
-        if Some(&state) == self.last_background_recovery_state.as_ref() {
+        if self.last_background_recovery_state.as_deref() == Some(state.as_ref()) {
             return;
         }
 
-        match save_tab_state(&state) {
-            Ok(()) => {
-                self.last_background_recovery_state = Some(state);
-            }
-            Err(err) => {
-                tracing::warn!("后台保存恢复状态失败：{:?}", err);
-            }
-        }
+        // 序列化 + 写盘交给后台；Arc 同时留在本结构里做下次比较，避免大状态再克隆一份。
+        // 写失败只记日志（见 spawn_save_tab_state），下一次状态变化会重新写入。
+        spawn_save_tab_state(state.clone(), cx).detach();
+        self.last_background_recovery_state = Some(state);
     }
 
     fn stage_window_bounds(&mut self, next_bounds: SavedWindowBounds) -> bool {

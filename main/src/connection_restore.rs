@@ -20,7 +20,6 @@ use one_core::{
     popup_window::{PopupWindowOptions, open_popup_window},
     storage::{StoredConnection, Workspace},
     tab_container::TabContainerState,
-    tab_persistence::load_tab_state,
 };
 
 use crate::{home_tab::HomePage, omnihub_app::GlobalMainWindowHandle};
@@ -38,10 +37,16 @@ pub struct ResolvedConnectionRestoreItem {
     pub ssh_terminal: Option<SshTerminalRestoreState>,
 }
 
-pub fn load_pending_connection_restore_snapshot() -> Option<ConnectionRestoreSnapshot> {
+/// 只用已经解析好的标签状态构建待恢复快照。
+///
+/// 启动路径已经读取过一次 `tab_state.json`，这里不再重复读盘；
+/// 合并逻辑与原实现一致：持久化快照中的条目优先，按 `snapshot_id` 去重。
+pub fn pending_snapshot_from_tab_state(
+    tab_state: &TabContainerState,
+) -> Option<ConnectionRestoreSnapshot> {
     match load_connection_restore_snapshot() {
         Ok(mut snapshot) => {
-            merge_tab_state_snapshot_items(&mut snapshot);
+            merge_snapshot_items(&mut snapshot, snapshot_from_tab_state(tab_state));
             (!snapshot.items.is_empty()).then_some(snapshot)
         }
         Err(error) => {
@@ -54,13 +59,25 @@ pub fn load_pending_connection_restore_snapshot() -> Option<ConnectionRestoreSna
     }
 }
 
-fn merge_tab_state_snapshot_items(snapshot: &mut ConnectionRestoreSnapshot) {
-    let Ok(tab_state) = load_tab_state() else {
-        return;
-    };
+/// 标签状态解析失败时的回退：仅使用持久化的连接恢复文件。
+pub fn pending_snapshot_from_restore_file() -> Option<ConnectionRestoreSnapshot> {
+    match load_connection_restore_snapshot() {
+        Ok(snapshot) => (!snapshot.items.is_empty()).then_some(snapshot),
+        Err(error) => {
+            tracing::warn!(
+                "{}",
+                t!("ConnectionRestore.snapshot_read_failed", error = error)
+            );
+            None
+        }
+    }
+}
 
-    let tab_state_snapshot = snapshot_from_tab_state(&tab_state);
-    if tab_state_snapshot.items.is_empty() {
+fn merge_snapshot_items(
+    snapshot: &mut ConnectionRestoreSnapshot,
+    incoming: ConnectionRestoreSnapshot,
+) {
+    if incoming.items.is_empty() {
         return;
     }
 
@@ -70,7 +87,7 @@ fn merge_tab_state_snapshot_items(snapshot: &mut ConnectionRestoreSnapshot) {
         .map(|item| item.snapshot_id.clone())
         .collect::<HashSet<_>>();
 
-    for item in tab_state_snapshot.items {
+    for item in incoming.items {
         if existing_snapshot_ids.insert(item.snapshot_id.clone()) {
             snapshot.items.push(item);
         }
@@ -739,5 +756,41 @@ impl Render for ConnectionRestoreDialogContent {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, title: &str) -> ConnectionRestoreItem {
+        ConnectionRestoreItem {
+            snapshot_id: id.to_string(),
+            kind: ConnectionRestoreKind::SshTerminal,
+            connection_id: Some(1),
+            workspace_id: None,
+            active_connection_id: None,
+            local_terminal: None,
+            ssh_terminal: None,
+            title: title.to_string(),
+        }
+    }
+
+    /// 启动路径改为「一次解析 + 合并」后，合入语义必须与原双读版本一致：
+    /// 持久化文件中的条目优先，仅有新 id 的标签快照被追加。
+    #[test]
+    fn merge_keeps_persisted_items_and_appends_new_ones() {
+        let mut base = ConnectionRestoreSnapshot::default();
+        base.items.push(item("a", "persisted-a"));
+        let incoming = ConnectionRestoreSnapshot {
+            items: vec![item("a", "tab-a"), item("b", "tab-b")],
+            ..ConnectionRestoreSnapshot::default()
+        };
+
+        merge_snapshot_items(&mut base, incoming);
+
+        assert_eq!(base.items.len(), 2);
+        assert_eq!(base.items[0].title, "persisted-a");
+        assert_eq!(base.items[1].snapshot_id, "b");
     }
 }

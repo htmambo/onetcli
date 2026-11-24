@@ -21,7 +21,7 @@ use rust_i18n::t;
 use sha2::Sha256;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// 本地加密密钥文件名
 const KEY_STORAGE_FILE: &str = "key_storage";
@@ -103,14 +103,32 @@ fn derive_encryption_key() -> [u8; 32] {
     derive_encryption_key_with_salt(&salt)
 }
 
-/// 获取平台提供的设备唯一 ID。
+/// 获取平台提供的设备唯一 ID，成功结果在进程内缓存。
+///
+/// 读取本身在 macOS 上是一次 `ioreg` 子进程 fork，而本函数位于
+/// 每次 `KeyStorage::load()` 的密钥派生路径上（云同步按连接逐个加解密、
+/// 连接密码按需解密），重复读取会在 UI/同步线程上持续付出进程创建开销。
+///
+/// 只缓存成功读取的结果：瞬时失败（启动早期、容器内 machine-id 未挂载）
+/// 仍会在下次调用时重试，避免把降级指纹固化到整个进程生命周期。
+fn machine_id() -> Option<String> {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    if let Some(id) = CACHE.get() {
+        return Some(id.clone());
+    }
+    let id = read_machine_id()?;
+    let _ = CACHE.set(id.clone());
+    Some(id)
+}
+
+/// 按平台读取设备唯一 ID。
 ///
 /// Linux: 读 `/var/lib/dbus/machine-id` 或 `/etc/machine-id`（FS 标准库即可）。
 /// Windows: 读注册表 `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
 /// macOS: 通过 `ioreg` 取 `IOPlatformUUID`（避免引入 `system-configuration` 依赖）。
 ///
 /// 任一读取失败/超时返回 `None`，调用方降级到仅 arch+hostname+username 指纹。
-fn machine_id() -> Option<String> {
+fn read_machine_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         for path in ["/var/lib/dbus/machine-id", "/etc/machine-id"] {

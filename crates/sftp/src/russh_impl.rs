@@ -31,6 +31,17 @@ const BUFFER_SIZE: usize = 256 * 1024; // 256 KB
 const PIPELINE_CHUNK_SIZE: u32 = 61440; // 60 KB per read request (within 65535 packet limit)
 const MAX_INFLIGHT_REQUESTS: usize = 64; // 最多 64 个并发请求
 const PIPELINE_THRESHOLD: u64 = 512 * 1024; // 超过 512 KB 的文件才走流水线
+/// 上传写请求的在途并发数。russh-sftp 的高层 `File::write_all` 会按此值
+/// 流水线发送写请求并保序回收 ack；默认 8 在「高延迟 + 服务器单包上限小」
+/// 的链路上容易受 RTT 限制。
+const SFTP_MAX_CONCURRENT_WRITES: usize = 32;
+
+fn sftp_session_config() -> russh_sftp::client::Config {
+    russh_sftp::client::Config {
+        max_concurrent_writes: SFTP_MAX_CONCURRENT_WRITES,
+        ..Default::default()
+    }
+}
 
 fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<()> {
     if cancelled.load(Ordering::Relaxed) {
@@ -251,7 +262,8 @@ impl RusshSftpClient {
             guard.open_raw_channel().await?
         };
         channel.request_subsystem(true, "sftp").await?;
-        let sftp = SftpSession::new(channel.into_stream()).await?;
+        let sftp =
+            SftpSession::new_with_config(channel.into_stream(), sftp_session_config()).await?;
 
         Ok(Self {
             sftp,
@@ -853,7 +865,8 @@ impl SftpClient for RusshSftpClient {
         let channel = session.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
 
-        let sftp = SftpSession::new(channel.into_stream()).await?;
+        let sftp =
+            SftpSession::new_with_config(channel.into_stream(), sftp_session_config()).await?;
 
         Ok(Self {
             sftp,
