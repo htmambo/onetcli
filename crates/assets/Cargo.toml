@@ -18,3 +18,5 @@ doctest = false
 anyhow.workspace = true
 gpui.workspace = true
 rust-embed = { version = "8.7.2", features = ["interpolate-folder-path"] }
+[lints]
+workspace = true

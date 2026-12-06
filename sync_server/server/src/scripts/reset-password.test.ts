@@ -45,23 +45,23 @@ test("resolveNewPassword 在交互模式下使用 prompt 返回值", async () =>
   assert.equal(password, "prompt-password-123");
 });
 
-test("resetPasswordForEmail 更新密码并清理已有会话", () => {
+test("resetPasswordForEmail 更新密码并清理已有会话", async () => {
   const { database, cleanup } = createTestDatabase();
 
   try {
-    const user = database.createUser("user@example.com", hashPassword("old-password-123"));
+    const user = database.createUser("user@example.com", await hashPassword("old-password-123"));
     const tokenHashes = [sha256("token-1"), sha256("token-2")];
     database.createSession(user.id, tokenHashes[0], plusHoursIso(1));
     database.createSession(user.id, tokenHashes[1], plusHoursIso(1));
 
-    const result = resetPasswordForEmail(database, "User@Example.com", "new-password-123");
+    const result = await resetPasswordForEmail(database, "User@Example.com", "new-password-123");
     const updatedUser = database.findUserByEmail("user@example.com");
 
     assert.ok(updatedUser);
     assert.equal(result.email, "user@example.com");
     assert.equal(result.revokedSessions, 2);
-    assert.equal(verifyPassword("new-password-123", updatedUser.password_hash), true);
-    assert.equal(verifyPassword("old-password-123", updatedUser.password_hash), false);
+    assert.equal(await verifyPassword("new-password-123", updatedUser.password_hash), true);
+    assert.equal(await verifyPassword("old-password-123", updatedUser.password_hash), false);
     assert.equal(database.findSessionWithUserByTokenHash(tokenHashes[0]), null);
     assert.equal(database.findSessionWithUserByTokenHash(tokenHashes[1]), null);
   } finally {
@@ -69,11 +69,11 @@ test("resetPasswordForEmail 更新密码并清理已有会话", () => {
   }
 });
 
-test("resetPasswordForEmail 在用户不存在时失败", () => {
+test("resetPasswordForEmail 在用户不存在时失败", async () => {
   const { database, cleanup } = createTestDatabase();
 
   try {
-    assert.throws(
+    await assert.rejects(
       () => resetPasswordForEmail(database, "missing@example.com", "new-password-123"),
       /用户不存在/,
     );

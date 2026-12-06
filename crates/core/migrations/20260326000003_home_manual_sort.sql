@@ -1,6 +1,6 @@
-ALTER TABLE workspaces ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
-
-ALTER TABLE connections ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+-- 20260326000003: 手动排序列与初始排序回填。
+-- sort_order 补列改由迁移运行器按 add_columns 定义逐列执行（init.sql 已含该列，
+-- 无条件 ALTER 会在全新库上因 duplicate column name 失败），本文件只保留回填逻辑。
 
 WITH ranked_workspaces AS (
     SELECT

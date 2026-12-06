@@ -112,6 +112,24 @@ export class DatabaseClient {
     this.db.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").run(passwordHash, now, userId);
   }
 
+  updateUserPasswordAndRevokeOtherSessions(userId: string, passwordHash: string, currentTokenHash: string) {
+    const now = nowIso();
+    this.db
+      .transaction(() => {
+        const result = this.db
+          .prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+          .run(passwordHash, now, userId);
+        if (result.changes !== 1) {
+          throw new Error("用户不存在");
+        }
+
+        this.db
+          .prepare("DELETE FROM auth_sessions WHERE user_id = ? AND token_hash <> ?")
+          .run(userId, currentTokenHash);
+      })
+      .immediate();
+  }
+
   createSession(userId: string, tokenHash: string, expiresAt: string): SessionRecord {
     const now = nowIso();
     const session: SessionRecord = {
@@ -201,6 +219,13 @@ export class DatabaseClient {
   deleteSessionsByUserId(userId: string): number {
     const result = this.db.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(userId);
     return result.changes;
+  }
+
+  countSessionsByUserId(userId: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM auth_sessions WHERE user_id = ?")
+      .get(userId) as { count: number };
+    return row.count;
   }
 
   deleteExpiredSessions() {

@@ -951,6 +951,30 @@ Settings:
         en: Set the sync_server URL, for example http://127.0.0.1:8787. Changes take effect immediately and require logging in again.
         zh-CN: 配置 sync_server 地址，例如 http://127.0.0.1:8787。修改后会立即生效，并需要重新登录。
         zh-HK: 配置 sync_server 地址，例如 http://127.0.0.1:8787。修改後會立即生效，並需要重新登入。
+      strict_https:
+        en: Strict HTTPS Mode
+        zh-CN: 严格 HTTPS 模式
+        zh-HK: 嚴格 HTTPS 模式
+      strict_https_desc:
+        en: Reject plain-HTTP sync_server addresses for non-loopback hosts. Loopback addresses (localhost / 127.x / ::1) are always allowed for local development.
+        zh-CN: 开启后，非回环地址（localhost / 127.x / ::1 除外）不允许配置明文 HTTP 的同步地址，避免凭据与数据明文传输。
+        zh-HK: 開啟後，非回環地址（localhost / 127.x / ::1 除外）不允許配置明文 HTTP 的同步地址，避免憑據與資料明文傳輸。
+      insecure_http_warning:
+        en: "Security warning: the sync server uses plain HTTP for a non-loopback host. Your credentials and sync data travel unencrypted. Consider using HTTPS."
+        zh-CN: "安全提示：同步地址对非回环主机使用明文 HTTP，登录凭据与同步数据将明文传输，建议改用 HTTPS。"
+        zh-HK: "安全提示：同步地址對非回環主機使用明文 HTTP，登入憑據與同步資料將明文傳輸，建議改用 HTTPS。"
+      base_url_rejected:
+        en: "Address rejected: %{error}"
+        zh-CN: "地址被拒绝: %{error}"
+        zh-HK: "地址被拒絕: %{error}"
+      legacy_bundle_migration:
+        en: Allow Legacy Bundle Migration
+        zh-CN: 允许迁移旧版同步包
+        zh-HK: 允許遷移舊版同步包
+      legacy_bundle_migration_desc:
+        en: "For blob backends (Gist / WebDAV) encrypted with an older version: when enabled, the next sync accepts the legacy plaintext bundle and immediately re-encrypts it. Keep it off if your cloud data may be newer than local data."
+        zh-CN: "针对旧版本加密的 Blob 后端（Gist / WebDAV）同步包：开启后，下次同步会接受云端旧明文包并立即重加密上传。若云端数据可能比本地新，请保持关闭。"
+        zh-HK: "針對舊版本加密的 Blob 後端（Gist / WebDAV）同步包：開啟後，下次同步會接受雲端舊明文包並立即重加密上傳。若雲端資料可能比本地新，請保持關閉。"
       backend_type:
         en: Sync Backend
         zh-CN: 同步后端
@@ -1237,6 +1261,21 @@ Settings:
         en: Detect running processes when closing terminal tabs to prevent accidental data loss
         zh-CN: 关闭终端标签页时检测是否有运行中的进程，防止意外丢失数据
         zh-HK: 關閉終端標籤頁時檢測是否有運行中的進程，防止意外丟失數據
+
+    # 远程桌面设置
+    RemoteDesktop:
+      group_title:
+        en: Remote Desktop
+        zh-CN: 远程桌面
+        zh-HK: 遠端桌面
+      auto_clipboard:
+        en: Auto clipboard sync
+        zh-CN: 剪贴板自动同步
+        zh-HK: 剪貼簿自動同步
+      auto_clipboard_desc:
+        en: Automatically sync clipboard between local and remote machine. Disabled by default since clipboard content may contain sensitive data; copy/paste shortcuts still work.
+        zh-CN: 在本机与远程机器间自动双向同步剪贴板。默认关闭：剪贴板内容可能含敏感数据；复制/粘贴快捷键不受影响。
+        zh-HK: 在本機與遠端機器間自動雙向同步剪貼簿。預設關閉：剪貼簿內容可能含敏感資料；複製/貼上快捷鍵不受影響。
 
     # 数据库设置
     Database:
@@ -3270,9 +3309,9 @@ UpdateGithub:
     zh-CN: "sha256sums.txt 中未找到 %{asset} 的校验值"
     zh-HK: "sha256sums.txt 中未找到 %{asset} 的校驗值"
   sha256sums_unavailable:
-    en: "GitHub Release did not provide usable sha256sums.txt, the download will skip SHA256 verification"
-    zh-CN: "GitHub Release 未提供可用 sha256sums.txt，下载将跳过 SHA256 校验"
-    zh-HK: "GitHub Release 未提供可用 sha256sums.txt，下載將跳過 SHA256 校驗"
+    en: "GitHub Release did not provide usable sha256sums.txt; update installation is blocked"
+    zh-CN: "GitHub Release 未提供可用 sha256sums.txt，已阻止安装更新"
+    zh-HK: "GitHub Release 未提供可用 sha256sums.txt，已阻止安裝更新"
 
 UpdateCheck:
   task_join_failed:

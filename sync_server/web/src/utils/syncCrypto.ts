@@ -5,7 +5,8 @@ const ENCRYPTED_PREFIX_V2 = "ENC:V2:";
 const ENCRYPTED_PREFIX_V3 = "ENC:V3:";
 const DERIVE_SALT = "onehub_password_encryption_salt_v1";
 /// V3 派生盐：必须与 Rust 端 crypto.rs 的 MASTER_KEY_APP_SALT_V3 完全一致
-const MASTER_KEY_APP_SALT_V3 = "omnihub-master-key-v3-argon2id-salt-v1";
+/// （bundle AEAD 与数据加密共享该应用级常量盐；verifier 的 argon2 盐是逐条随机的）
+export const MASTER_KEY_APP_SALT_V3 = "omnihub-master-key-v3-argon2id-salt-v1";
 const VERIFICATION_MAGIC = "ONEHUB_KEY_VERIFY_V1";
 const NONCE_LENGTH = 12;
 const SALT_LENGTH = 16;
@@ -124,7 +125,62 @@ async function decryptV1Payload(encodedPayload: string, key: CryptoKey): Promise
   }
 }
 
-/// 验证主密钥是否正确（仅支持 V1 格式）
+/// 验证 argon2id 派生格式的 key_verification 载荷
+///
+/// 输入为已解码的字节（salt(16) + nonce(12) + ciphertext）。
+/// 注意：verifier 的 argon2 盐是逐条随机的（生成时写入载荷），
+/// 不是 V3 数据加密路径使用的应用级常量盐。
+async function verifyArgon2idPayload(
+  masterKey: string,
+  payload: Uint8Array,
+): Promise<boolean> {
+  ensureWebCryptoSupport();
+  if (payload.length <= SALT_LENGTH + NONCE_LENGTH) {
+    return false;
+  }
+
+  const salt = payload.slice(0, SALT_LENGTH);
+  const nonce = payload.slice(SALT_LENGTH, SALT_LENGTH + NONCE_LENGTH);
+  const ciphertext = payload.slice(SALT_LENGTH + NONCE_LENGTH);
+
+  const keyBytes = await argon2id({
+    password: masterKey,
+    salt,
+    parallelism: ARGON2_PARALLELISM,
+    memorySize: ARGON2_MEMORY_SIZE_KIB,
+    iterations: ARGON2_ITERATIONS,
+    hashLength: AES_KEY_LENGTH,
+    outputType: "binary",
+  });
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes as BufferSource,
+    "AES-GCM",
+    false,
+    ["decrypt"],
+  );
+
+  try {
+    const plaintext = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: nonce },
+      key,
+      ciphertext,
+    );
+    return toUtf8String(plaintext) === VERIFICATION_MAGIC;
+  } catch {
+    return false;
+  }
+}
+
+/// 验证主密钥是否正确
+///
+/// verifier 格式（整体 base64 编码，与 Rust crypto.rs 对应）：
+/// - V3/V2：base64("V3:" + salt(16) + nonce(12) + ciphertext)，argon2id 派生
+/// - V1：base64(nonce(12) + ciphertext)，SHA-256 派生
+///
+/// 版本分发基于解码后的前 3 字节（不是 base64 文本）；
+/// 检测到未知版本时抛出结构化错误（而非返回 false），
+/// 旧客户端收到新版本 verifier 时可提示升级。
 export async function verifySyncMasterKey(
   masterKey: string,
   verificationData: string,
@@ -133,6 +189,28 @@ export async function verifySyncMasterKey(
     return false;
   }
 
+  // 版本判断需要解码：base64 文本不含明文 "V3:" 前缀
+  let decoded: Uint8Array;
+  try {
+    decoded = decodeBase64(verificationData);
+  } catch {
+    return false;
+  }
+
+  const versionByte = decoded.length >= 3 ? decoded[1] : undefined;
+  const isVersioned = decoded.length >= 3 && decoded[0] === 0x56 /* V */ && versionByte !== undefined && decoded[2] === 0x3a /* : */;
+
+  if (isVersioned) {
+    if (versionByte === 0x32 /* 2 */ || versionByte === 0x33 /* 3 */) {
+      return await verifyArgon2idPayload(masterKey, decoded.slice(3));
+    }
+    // 更高/未知版本：结构化拒绝，旧客户端可提示升级
+    throw new SyncCryptoError(
+      `不支持的密钥版本 V${versionByte - 0x30}，请升级客户端后重试`,
+    );
+  }
+
+  // V1：base64(nonce(12) + ciphertext)，SHA-256 派生
   try {
     const key = await deriveKey(masterKey);
     const plaintext = await decryptV1Payload(verificationData, key);

@@ -420,11 +420,17 @@ impl PostgresDbConnection {
         }
     }
 
+    /// PG 简单查询协议会在服务端完整返回后才交给驱动，无法游标级停读；
+    /// 这里对已物化的行做截断并如实置 `truncated`，物化超限时记录降级日志。
+    /// SELECT/CTE 语句已在 SQL 层追加探针 LIMIT N+1（见 `apply_query_max_rows`）：
+    /// 服务端最多吐 N+1 行，超 N 即可判定截断；不可注入的语句（数据修改类
+    /// CTE、FOR UPDATE 等）则依赖此处的物化后截断兜底。
     fn build_query_result(
         stmt: &Statement,
         rows: Vec<Row>,
         sql: String,
         elapsed_ms: u128,
+        max_rows: Option<usize>,
     ) -> SqlResult {
         let columns: Vec<String> = stmt
             .columns()
@@ -442,14 +448,27 @@ impl PostgresDbConnection {
             })
             .collect();
 
-        let all_rows: Vec<Vec<Option<String>>> = rows
-            .iter()
-            .map(|row| {
-                (0..columns.len())
-                    .map(|i| Self::extract_value(row, i))
-                    .collect()
-            })
-            .collect();
+        let materialized = rows.len();
+        let mut truncated = false;
+        let extract_row = |row: &Row| {
+            (0..columns.len())
+                .map(|i| Self::extract_value(row, i))
+                .collect()
+        };
+        let all_rows: Vec<Vec<Option<String>>> = match max_rows {
+            Some(max_rows) if materialized > max_rows => {
+                truncated = true;
+                // 只记行数与上限，不记 SQL 文本（查询字面量可能含敏感数据）。
+                // PG 简单查询协议无法游标级停读，物化超限属于已知降级。
+                tracing::debug!(
+                    rows_before = materialized,
+                    max_rows,
+                    "row cap applied after materialization (PostgreSQL simple query protocol)"
+                );
+                rows.iter().take(max_rows).map(extract_row).collect()
+            }
+            _ => rows.iter().map(extract_row).collect(),
+        };
 
         SqlResult::Query(QueryResult {
             sql,
@@ -457,6 +476,7 @@ impl PostgresDbConnection {
             column_meta,
             rows: all_rows,
             elapsed_ms,
+            truncated,
         })
     }
 
@@ -470,7 +490,7 @@ impl PostgresDbConnection {
         })
     }
 
-    fn should_retry_without_tls(error: &dyn std::error::Error) -> bool {
+    fn is_certificate_verification_error(error: &dyn std::error::Error) -> bool {
         let mut current = Some(error);
         while let Some(err) = current {
             let message = err.to_string().to_ascii_lowercase();
@@ -606,31 +626,17 @@ impl DbConnection for PostgresDbConnection {
                         );
                         client
                     }
-                    Err(error) if Self::should_retry_without_tls(&error) => {
-                        warn!(
-                            "[PostgreSQL] TLS connect failed in prefer mode, retrying without TLS: {}",
+                    Err(error) if Self::is_certificate_verification_error(&error) => {
+                        // 证书错误意味着对端身份或信任链不可信，不能把它当成
+                        // “服务端不支持 TLS”而降级，否则中间人可主动触发明文重连。
+                        error!(
+                            "[PostgreSQL] TLS certificate verification failed; plaintext fallback disabled: {}",
                             error
                         );
-                        info!(
-                            "[PostgreSQL][Timing] connect_with_tls_failed={}ms ssl_mode=Prefer reason={}",
-                            tls_connect_started.elapsed().as_millis(),
-                            error
-                        );
-                        let retry_started = Instant::now();
-                        let client = Self::connect_without_tls(&pg_config).await.map_err(
-                            |retry_error| {
-                                error!(
-                                    "[PostgreSQL] Non-TLS retry after TLS failure also failed: {}",
-                                    retry_error
-                                );
-                                DbError::connection_with_source("failed to connect", retry_error)
-                            },
-                        )?;
-                        info!(
-                            "[PostgreSQL][Timing] retry_without_tls={}ms ssl_mode=Prefer",
-                            retry_started.elapsed().as_millis()
-                        );
-                        client
+                        return Err(DbError::connection_with_source(
+                            "TLS certificate verification failed; plaintext fallback is disabled",
+                            error,
+                        ));
                     }
                     Err(error) => {
                         error!("[PostgreSQL] Connection failed: {}", error);
@@ -783,6 +789,7 @@ impl DbConnection for PostgresDbConnection {
                                         rows,
                                         sql.to_string(),
                                         elapsed_ms,
+                                        options.max_rows,
                                     )
                                 }
                                 Err(e) => {
@@ -953,6 +960,7 @@ impl DbConnection for PostgresDbConnection {
                                         rows,
                                         sql.to_string(),
                                         elapsed_ms,
+                                        options.max_rows,
                                     )
                                 }
                                 Err(e) => {
@@ -1064,6 +1072,9 @@ impl DbConnection for PostgresDbConnection {
                                 rows,
                                 query_string,
                                 elapsed_ms,
+                                // query() 是底层单查询入口：保持历史无界语义，
+                                // max_rows 由上层 exec 路径（ExecOptions）携带
+                                None,
                             ))
                         }
                         Err(e) => {
@@ -1231,6 +1242,7 @@ impl DbConnection for PostgresDbConnection {
                                             rows,
                                             sql.clone(),
                                             elapsed_ms,
+                                            options.max_rows,
                                         )
                                     }
                                     Err(e) => {
@@ -1267,6 +1279,8 @@ impl DbConnection for PostgresDbConnection {
                         current, result, bytes_read, total_size,
                     );
                     if sender.send(progress).await.is_err() {
+                        // 接收端关闭视为取消，事务型流式执行必须回滚已执行前缀。
+                        has_error = true;
                         break;
                     }
 
@@ -1276,9 +1290,19 @@ impl DbConnection for PostgresDbConnection {
                 }
 
                 if has_error {
-                    let _ = tx.rollback().await;
+                    tx.rollback().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to rollback streaming transaction",
+                            e,
+                        )
+                    })?;
                 } else {
-                    let _ = tx.commit().await;
+                    tx.commit().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to commit streaming transaction",
+                            e,
+                        )
+                    })?;
                 }
             } else {
                 while let Some(stmt_result) = parser.next() {
@@ -1353,6 +1377,7 @@ impl DbConnection for PostgresDbConnection {
                                             rows,
                                             sql.clone(),
                                             elapsed_ms,
+                                            options.max_rows,
                                         )
                                     }
                                     Err(e) => {
@@ -1461,6 +1486,7 @@ impl DbConnection for PostgresDbConnection {
                                             rows,
                                             sql.clone(),
                                             elapsed_ms,
+                                            options.max_rows,
                                         )
                                     }
                                     Err(e) => {
@@ -1495,6 +1521,8 @@ impl DbConnection for PostgresDbConnection {
 
                     let progress = StreamingProgress::new(current, total, result);
                     if sender.send(progress).await.is_err() {
+                        // 接收端关闭视为取消，事务型流式执行必须回滚已执行前缀。
+                        has_error = true;
                         break;
                     }
 
@@ -1504,9 +1532,19 @@ impl DbConnection for PostgresDbConnection {
                 }
 
                 if has_error {
-                    let _ = tx.rollback().await;
+                    tx.rollback().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to rollback streaming transaction",
+                            e,
+                        )
+                    })?;
                 } else {
-                    let _ = tx.commit().await;
+                    tx.commit().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to commit streaming transaction",
+                            e,
+                        )
+                    })?;
                 }
             } else {
                 for (index, sql) in statements.into_iter().enumerate() {
@@ -1558,6 +1596,7 @@ impl DbConnection for PostgresDbConnection {
                                             rows,
                                             sql.clone(),
                                             elapsed_ms,
+                                            options.max_rows,
                                         )
                                     }
                                     Err(e) => {
@@ -1728,18 +1767,22 @@ mod tests {
     }
 
     #[test]
-    fn retry_without_tls_matches_peer_certificate_errors() {
+    fn certificate_verification_errors_are_classified_without_plaintext_retry() {
         let error = std::io::Error::other(
             "invalid peer certificate: Other(OtherError(UnsupportedCertVersion))",
         );
 
-        assert!(PostgresDbConnection::should_retry_without_tls(&error));
+        assert!(PostgresDbConnection::is_certificate_verification_error(
+            &error
+        ));
     }
 
     #[test]
-    fn retry_without_tls_ignores_non_tls_errors() {
+    fn non_tls_errors_are_not_certificate_verification_errors() {
         let error = std::io::Error::other("password authentication failed for user postgres");
 
-        assert!(!PostgresDbConnection::should_retry_without_tls(&error));
+        assert!(!PostgresDbConnection::is_certificate_verification_error(
+            &error
+        ));
     }
 }

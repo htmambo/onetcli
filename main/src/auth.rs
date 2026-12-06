@@ -456,7 +456,7 @@ pub fn save_auth_data(access_token: &str, refresh_token: &str, user_id: &str, ex
         });
 
         if let Ok(json) = serde_json::to_string(&data) {
-            match std::fs::write(&path, json) {
+            match crate::secure_file::write_private_file(&path, json.as_bytes()) {
                 Ok(()) => info!(
                     "{}",
                     t!(

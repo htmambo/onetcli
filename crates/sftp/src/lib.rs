@@ -67,6 +67,23 @@ pub(crate) fn validate_read_size(file_size: usize, max_bytes: usize) -> Result<(
     Ok(())
 }
 
+/// 服务端目录项只能作为本地目标下的单个普通路径组件使用。
+/// 拒绝绝对路径、父目录、平台分隔符与 NUL，避免恶意 SFTP 服务端越界写入。
+pub fn is_safe_local_child_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('\0')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && std::path::Path::new(name).components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
 #[async_trait]
 pub trait SftpClient: Send + Sync {
     async fn connect(ssh_config: SshConnectConfig) -> Result<Self>
@@ -143,12 +160,24 @@ pub trait SftpClient: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_read_size;
+    use super::{is_safe_local_child_name, validate_read_size};
 
     #[test]
     fn validate_read_size_allows_files_within_limit() {
         assert!(validate_read_size(1024, 1024).is_ok());
         assert!(validate_read_size(512, 1024).is_ok());
+    }
+
+    #[test]
+    fn local_child_name_rejects_escape_attempts() {
+        assert!(is_safe_local_child_name("report.txt"));
+        assert!(is_safe_local_child_name("中文 名称.md"));
+        for unsafe_name in ["", ".", "..", "../x", "a/b", "a\\b", "/tmp/x", "a\0b"] {
+            assert!(
+                !is_safe_local_child_name(unsafe_name),
+                "应拒绝不安全名称: {unsafe_name:?}"
+            );
+        }
     }
 
     #[test]

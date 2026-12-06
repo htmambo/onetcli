@@ -26,7 +26,11 @@ export async function resolveNewPassword(
   return passwordSchema.parse(promptedPassword);
 }
 
-export function resetPasswordForEmail(database: DatabaseClient, email: string, newPassword: string) {
+export async function resetPasswordForEmail(
+  database: DatabaseClient,
+  email: string,
+  newPassword: string,
+) {
   const normalizedEmail = emailSchema.parse(email);
   const validatedPassword = passwordSchema.parse(newPassword);
   const user = database.findUserByEmail(normalizedEmail);
@@ -35,7 +39,7 @@ export function resetPasswordForEmail(database: DatabaseClient, email: string, n
     throw new Error("用户不存在");
   }
 
-  database.updateUserPassword(user.id, hashPassword(validatedPassword));
+  database.updateUserPassword(user.id, await hashPassword(validatedPassword));
   const revokedSessions = database.deleteSessionsByUserId(user.id);
 
   return {
@@ -80,7 +84,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   try {
     const newPassword = await resolveNewPassword(argvPassword, Boolean(process.stdin.isTTY), promptHiddenPassword);
-    const result = resetPasswordForEmail(database, email, newPassword);
+    const result = await resetPasswordForEmail(database, email, newPassword);
     console.log(`密码已重置: ${result.email}，已撤销 ${result.revokedSessions} 个会话`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : "密码重置失败");

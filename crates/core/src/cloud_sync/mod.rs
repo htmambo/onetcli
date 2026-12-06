@@ -19,6 +19,7 @@
 
 pub mod blob_vault;
 mod blob_vault_driver;
+pub(crate) mod bundle_aead;
 mod certificate_sync;
 pub mod client;
 #[cfg(test)]

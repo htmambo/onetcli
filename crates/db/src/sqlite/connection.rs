@@ -10,8 +10,8 @@ use tracing::{debug, error, info};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
-    ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult, SqlSource,
-    apply_query_max_rows,
+    ExecOptions, ExecResult, QueryColumnMeta, QueryResult, RowCap, SqlErrorInfo, SqlResult,
+    SqlSource, apply_query_max_rows,
 };
 use crate::{DatabasePlugin, format_message, truncate_str};
 use one_core::storage::DbConnectionConfig;
@@ -70,6 +70,7 @@ impl SqliteDbConnection {
         rows: Vec<Vec<Option<String>>>,
         sql: String,
         elapsed_ms: u128,
+        truncated: bool,
     ) -> SqlResult {
         let column_meta: Vec<QueryColumnMeta> = columns
             .iter()
@@ -88,6 +89,7 @@ impl SqliteDbConnection {
             column_meta,
             rows,
             elapsed_ms,
+            truncated,
         })
     }
 
@@ -101,7 +103,12 @@ impl SqliteDbConnection {
         })
     }
 
-    fn execute_statement(conn: &Connection, sql: &str, start: Instant) -> SqlResult {
+    fn execute_statement(
+        conn: &Connection,
+        sql: &str,
+        start: Instant,
+        max_rows: Option<usize>,
+    ) -> SqlResult {
         let sql_preview = if sql.len() > 200 {
             format!("{}...", truncate_str(sql, 200))
         } else {
@@ -144,10 +151,17 @@ impl SqliteDbConnection {
                         .map(|c| c.decl_type().map(|s| s.to_string()))
                         .collect();
 
-                    let rows_result: Result<Vec<Vec<Option<String>>>, rusqlite::Error> =
+                    let rows_result: Result<(Vec<Vec<Option<String>>>, bool), rusqlite::Error> =
                         stmt.query([]).and_then(|mut rows| {
+                            // 游标级行数上限：最多物化 N 行、最多读取 N+1 行。
+                            // 上游注入的是探针 LIMIT N+1（见 apply_query_max_rows），
+                            // 因此第 N+1 行可达，truncated 由 RowCap 派生。
+                            let mut cap = RowCap::new(max_rows);
                             let mut data_rows = Vec::new();
                             while let Some(row) = rows.next()? {
+                                if !cap.admit() {
+                                    break;
+                                }
                                 let row_data: Vec<Option<String>> = (0..column_count)
                                     .map(|i| {
                                         let decl_type =
@@ -159,17 +173,18 @@ impl SqliteDbConnection {
                                     .collect();
                                 data_rows.push(row_data);
                             }
-                            Ok(data_rows)
+                            Ok((data_rows, cap.truncated()))
                         });
 
                     match rows_result {
-                        Ok(data_rows) => {
+                        Ok((data_rows, truncated)) => {
                             let elapsed_ms = start.elapsed().as_millis();
                             debug!(
-                                "[SQLite] Query completed: {} rows, {} columns, {}ms",
+                                "[SQLite] Query completed: {} rows, {} columns, {}ms, truncated={}",
                                 data_rows.len(),
                                 columns.len(),
-                                elapsed_ms
+                                elapsed_ms,
+                                truncated
                             );
                             Self::build_query_result(
                                 columns,
@@ -177,6 +192,7 @@ impl SqliteDbConnection {
                                 data_rows,
                                 sql.to_string(),
                                 elapsed_ms,
+                                truncated,
                             )
                         }
                         Err(e) => {
@@ -384,7 +400,12 @@ impl DbConnection for SqliteDbConnection {
                     .map_err(|e| DbError::Internal(format!("lock poisoned: {}", e)))?;
                 let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
 
-                Ok(Self::execute_statement(conn, &sql_owned, start))
+                Ok(Self::execute_statement(
+                    conn,
+                    &sql_owned,
+                    start,
+                    options.max_rows,
+                ))
             })
             .await
             {
@@ -466,7 +487,9 @@ impl DbConnection for SqliteDbConnection {
                 .map_err(|e| DbError::Internal(format!("lock poisoned: {}", e)))?;
             let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
 
-            Ok(Self::execute_statement(conn, &query_owned, start))
+            // 有意无界：query() 服务导出与表数据分页，不得加帽
+            // （max_rows 由上层 exec 路径的 ExecOptions 携带，见 RowCap 语义）。
+            Ok(Self::execute_statement(conn, &query_owned, start, None))
         })
         .await
         .map_err(|e| {
@@ -568,7 +591,12 @@ impl DbConnection for SqliteDbConnection {
                             .lock()
                             .map_err(|e| DbError::Internal(format!("lock poisoned: {}", e)))?;
                         let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
-                        Ok(Self::execute_statement(conn, &sql_owned, start))
+                        Ok(Self::execute_statement(
+                            conn,
+                            &sql_owned,
+                            start,
+                            options.max_rows,
+                        ))
                     })
                     .await
                     .map_err(|e| DbError::Internal(format!("task join error: {}", e)))??;
@@ -582,6 +610,7 @@ impl DbConnection for SqliteDbConnection {
                         current, result, bytes_read, total_size,
                     );
                     if sender.send(progress).await.is_err() {
+                        has_error = true;
                         break;
                     }
 
@@ -651,7 +680,12 @@ impl DbConnection for SqliteDbConnection {
                             .lock()
                             .map_err(|e| DbError::Internal(format!("lock poisoned: {}", e)))?;
                         let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
-                        Ok(Self::execute_statement(conn, &sql_owned, start))
+                        Ok(Self::execute_statement(
+                            conn,
+                            &sql_owned,
+                            start,
+                            options.max_rows,
+                        ))
                     })
                     .await
                     .map_err(|e| DbError::Internal(format!("task join error: {}", e)))??;
@@ -717,7 +751,12 @@ impl DbConnection for SqliteDbConnection {
                             .lock()
                             .map_err(|e| DbError::Internal(format!("lock poisoned: {}", e)))?;
                         let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
-                        Ok(Self::execute_statement(conn, &sql_owned, start))
+                        Ok(Self::execute_statement(
+                            conn,
+                            &sql_owned,
+                            start,
+                            options.max_rows,
+                        ))
                     })
                     .await
                     .map_err(|e| DbError::Internal(format!("task join error: {}", e)))??;
@@ -729,6 +768,7 @@ impl DbConnection for SqliteDbConnection {
 
                     let progress = StreamingProgress::new(current, total, result);
                     if sender.send(progress).await.is_err() {
+                        has_error = true;
                         break;
                     }
 
@@ -775,7 +815,12 @@ impl DbConnection for SqliteDbConnection {
                             .lock()
                             .map_err(|e| DbError::Internal(format!("lock poisoned: {}", e)))?;
                         let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
-                        Ok(Self::execute_statement(conn, &sql_owned, start))
+                        Ok(Self::execute_statement(
+                            conn,
+                            &sql_owned,
+                            start,
+                            options.max_rows,
+                        ))
                     })
                     .await
                     .map_err(|e| DbError::Internal(format!("task join error: {}", e)))??;
@@ -783,6 +828,7 @@ impl DbConnection for SqliteDbConnection {
                     let is_error = result.is_error();
                     let progress = StreamingProgress::new(current, total, result);
                     if sender.send(progress).await.is_err() {
+                        // 非事务模式无需回滚，直接停止发送。
                         break;
                     }
 
@@ -797,3 +843,11 @@ impl DbConnection for SqliteDbConnection {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "streaming_cancellation_tests.rs"]
+mod streaming_cancellation_tests;
+
+#[cfg(test)]
+#[path = "row_cap_tests.rs"]
+mod row_cap_tests;

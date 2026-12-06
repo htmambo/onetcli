@@ -18,7 +18,7 @@ export interface AuthSessionPayload {
 export class AuthService {
   constructor(private readonly database: DatabaseClient, private readonly sessionTtlHours: number) {}
 
-  register(email: string, password: string): AuthSessionPayload {
+  async register(email: string, password: string): Promise<AuthSessionPayload> {
     const normalizedEmail = emailSchema.parse(email);
     passwordSchema.parse(password);
 
@@ -26,16 +26,16 @@ export class AuthService {
       throw new Error("该邮箱已注册");
     }
 
-    const user = this.database.createUser(normalizedEmail, hashPassword(password));
+    const user = this.database.createUser(normalizedEmail, await hashPassword(password));
     return this.createSessionForUser(user.id);
   }
 
-  login(email: string, password: string): AuthSessionPayload {
+  async login(email: string, password: string): Promise<AuthSessionPayload> {
     const normalizedEmail = emailSchema.parse(email);
     passwordSchema.parse(password);
 
     const user = this.database.findUserByEmail(normalizedEmail);
-    if (!user || !verifyPassword(password, user.password_hash)) {
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
       throw new Error("邮箱或密码错误");
     }
 
@@ -49,16 +49,26 @@ export class AuthService {
     return payload;
   }
 
-  changePassword(userId: string, currentPassword: string, nextPassword: string) {
+  async changePassword(
+    userId: string,
+    currentPassword: string,
+    nextPassword: string,
+    currentTokenHash: string,
+  ): Promise<number> {
     passwordSchema.parse(currentPassword);
     passwordSchema.parse(nextPassword);
 
     const user = this.database.findUserById(userId);
-    if (!user || !verifyPassword(currentPassword, user.password_hash)) {
+    if (!user || !(await verifyPassword(currentPassword, user.password_hash))) {
       throw new Error("当前密码错误");
     }
 
-    this.database.updateUserPassword(userId, hashPassword(nextPassword));
+    this.database.updateUserPasswordAndRevokeOtherSessions(
+      userId,
+      await hashPassword(nextPassword),
+      currentTokenHash,
+    );
+    return this.database.countSessionsByUserId(userId);
   }
 
   updateProfile(userId: string, nickname: string): PublicUser {

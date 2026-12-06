@@ -279,9 +279,68 @@ pub(crate) fn build_app_http_client(
         .map_err(|err| t!("Settings.http_client_init_failed", error = err.to_string()).to_string())
 }
 
+/// sync_server 地址安全校验的反馈状态（6.5）
+///
+/// `warn`：地址已生效但存在明文 HTTP 风险提示；`error`：地址被拒绝未生效。
+#[derive(Clone, Debug)]
+pub(crate) struct SyncUrlSecurityFeedback {
+    pub is_error: bool,
+    pub message: SharedString,
+}
+
+/// 全局反馈槽（设置页渲染层读取；无 window 上下文时用于跨回调传递校验结果）
+#[derive(Default)]
+pub(crate) struct GlobalSyncUrlSecurityFeedback {
+    pub feedback: std::sync::Mutex<Option<SyncUrlSecurityFeedback>>,
+}
+
+impl gpui::Global for GlobalSyncUrlSecurityFeedback {}
+
+fn set_sync_url_feedback(feedback: Option<SyncUrlSecurityFeedback>, cx: &mut App) {
+    if !cx.has_global::<GlobalSyncUrlSecurityFeedback>() {
+        cx.set_global(GlobalSyncUrlSecurityFeedback::default());
+    }
+    if let Some(state) = cx.try_global::<GlobalSyncUrlSecurityFeedback>() {
+        if let Ok(mut slot) = state.feedback.lock() {
+            *slot = feedback;
+        }
+    }
+}
+
 fn apply_sync_server_url_setting(value: SharedString, cx: &mut App) {
     let editable = migrations::editable_sync_server_url(value.as_ref());
     let normalized = migrations::normalize_sync_server_url(&editable);
+
+    // 6.5：地址安全校验（严格 HTTPS 模式拒绝非回环明文 HTTP；宽松模式提示警告）。
+    // 校验结果通过全局反馈槽展示在设置项下方（此回调无 window 上下文，无法弹通知）。
+    set_sync_url_feedback(None, cx);
+    let strict_https = AppSettings::global(cx).sync_strict_https;
+    match one_core::cloud_sync::sync_server::SyncServerClient::validate_base_url_security(
+        &normalized,
+        strict_https,
+    ) {
+        one_core::cloud_sync::sync_server::BaseUrlSecurity::Ok => {}
+        one_core::cloud_sync::sync_server::BaseUrlSecurity::InsecureHttpWarning => {
+            set_sync_url_feedback(
+                Some(SyncUrlSecurityFeedback {
+                    is_error: false,
+                    message: t!("Settings.General.Sync.insecure_http_warning").into(),
+                }),
+                cx,
+            );
+        }
+        one_core::cloud_sync::sync_server::BaseUrlSecurity::Rejected(reason) => {
+            set_sync_url_feedback(
+                Some(SyncUrlSecurityFeedback {
+                    is_error: true,
+                    message: t!("Settings.General.Sync.base_url_rejected", error = reason).into(),
+                }),
+                cx,
+            );
+            return;
+        }
+    }
+
     let settings_changed = {
         let settings = AppSettings::global_mut(cx);
         if settings.sync_server_url == editable {
@@ -888,6 +947,113 @@ impl SettingsPanel {
                             })
                             .layout(Axis::Vertical)
                             .description(t!("Settings.General.Sync.server_url_desc").to_string()),
+                            // 6.5：地址安全校验反馈（警告/拒绝原因，仅校验未通过时显示）
+                            SettingItem::render(
+                                |_opts: &RenderOptions,
+                                 _window: &mut gpui::Window,
+                                 cx: &mut gpui::App| {
+                                    if AppSettings::global(cx).sync_backend_type != "sync_server" {
+                                        return gpui::div().into_any_element();
+                                    }
+                                    let feedback = cx
+                                        .try_global::<GlobalSyncUrlSecurityFeedback>()
+                                        .and_then(|state| {
+                                            state
+                                                .feedback
+                                                .lock()
+                                                .ok()
+                                                .and_then(|slot| slot.clone())
+                                        });
+                                    let Some(feedback) = feedback else {
+                                        return gpui::div().into_any_element();
+                                    };
+                                    let color = if feedback.is_error {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().warning
+                                    };
+                                    gpui::div()
+                                        .text_color(color)
+                                        .text_size(gpui::px(12.))
+                                        .child(feedback.message.to_string())
+                                        .into_any_element()
+                                },
+                            )
+                            .visible_when(|cx| {
+                                AppSettings::global(cx).sync_backend_type == "sync_server"
+                            }),
+                            // 6.5：严格 HTTPS 模式（拒绝非回环明文 HTTP 地址）
+                            SettingItem::new(
+                                t!("Settings.General.Sync.strict_https"),
+                                SettingField::switch(
+                                    |cx: &App| AppSettings::global(cx).sync_strict_https,
+                                    |val: bool, cx: &mut App| {
+                                        {
+                                            let settings = AppSettings::global_mut(cx);
+                                            settings.sync_strict_https = val;
+                                            settings.save();
+                                        }
+                                        // 6.5：开启严格模式时回溯校验已保存地址，
+                                        // 不合格者立即给出拒绝反馈（地址本身不删除）
+                                        if val
+                                            && AppSettings::global(cx).sync_backend_type
+                                                == "sync_server"
+                                        {
+                                            let current =
+                                                AppSettings::global(cx).sync_server_url.clone();
+                                            if !current.trim().is_empty() {
+                                                set_sync_url_feedback(None, cx);
+                                                if let one_core::cloud_sync::sync_server::
+                                                    BaseUrlSecurity::Rejected(reason) =
+                                                    one_core::cloud_sync::sync_server::SyncServerClient::validate_base_url_security(&current, true)
+                                                {
+                                                    set_sync_url_feedback(
+                                                        Some(SyncUrlSecurityFeedback {
+                                                            is_error: true,
+                                                            message: t!(
+                                                                "Settings.General.Sync.base_url_rejected",
+                                                                error = reason
+                                                            )
+                                                            .into(),
+                                                        }),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                                .default_value(default_settings.sync_strict_https),
+                            )
+                            .visible_when(|cx| {
+                                AppSettings::global(cx).sync_backend_type == "sync_server"
+                            })
+                            .description(t!("Settings.General.Sync.strict_https_desc").to_string()),
+                            // 6.1：旧版明文同步包显式迁移信任开关
+                            SettingItem::new(
+                                t!("Settings.General.Sync.legacy_bundle_migration"),
+                                SettingField::switch(
+                                    |cx: &App| {
+                                        AppSettings::global(cx).sync_allow_legacy_bundle_migration
+                                    },
+                                    |val: bool, cx: &mut App| {
+                                        let settings = AppSettings::global_mut(cx);
+                                        settings.sync_allow_legacy_bundle_migration = val;
+                                        settings.save();
+                                    },
+                                )
+                                .default_value(default_settings.sync_allow_legacy_bundle_migration),
+                            )
+                            .visible_when(|cx| {
+                                // legacy 明文 bundle 仅存在于 BlobVault 后端（gist/webdav），
+                                // sync_server 走 REST API 不产生 bundle
+                                AppSettings::global(cx).sync_backend_type == "github_gist"
+                                    || AppSettings::global(cx).sync_backend_type == "webdav"
+                            })
+                            .description(
+                                t!("Settings.General.Sync.legacy_bundle_migration_desc")
+                                    .to_string(),
+                            ),
                             // 登录/认证表单（仅 sync_server 后端显示）
                             SettingItem::render(
                                 |_opts: &RenderOptions,
@@ -1665,6 +1831,23 @@ impl SettingsPanel {
                             ),
                         ]),
                     themed_setting_group(SettingGroup::new(), cx)
+                        .title(t!("Settings.General.RemoteDesktop.group_title"))
+                        .items(vec![SettingItem::new(
+                            t!("Settings.General.RemoteDesktop.auto_clipboard"),
+                            SettingField::switch(
+                                |cx: &App| AppSettings::global(cx).remote_desktop_auto_clipboard,
+                                |val: bool, cx: &mut App| {
+                                    let settings = AppSettings::global_mut(cx);
+                                    settings.remote_desktop_auto_clipboard = val;
+                                    settings.save();
+                                },
+                            )
+                            .default_value(default_settings.remote_desktop_auto_clipboard),
+                        )
+                        .description(
+                            t!("Settings.General.RemoteDesktop.auto_clipboard_desc").to_string(),
+                        )]),
+                    themed_setting_group(SettingGroup::new(), cx)
                         .title(t!("Settings.General.Database.group_title"))
                         .items(vec![
                             SettingItem::new(
@@ -2087,6 +2270,33 @@ mod tests {
         settings.set_theme_preference("light");
         assert_eq!(settings.theme_mode, "light");
         assert!(!settings.auto_switch_theme);
+    }
+
+    #[test]
+    fn 同步安全相关设置默认关闭() {
+        // 6.1/6.5：迁移开关与严格 HTTPS 模式必须默认关闭（安全默认值）
+        let settings = AppSettings::default();
+        assert!(!settings.sync_allow_legacy_bundle_migration);
+        assert!(!settings.sync_strict_https);
+    }
+
+    #[test]
+    fn 严格模式下非回环明文地址被校验拒绝而回环放行() {
+        use one_core::cloud_sync::sync_server::BaseUrlSecurity;
+        use one_core::cloud_sync::sync_server::SyncServerClient;
+        // 6.5：设置层与 core 校验的一致性冒烟（详细矩阵见 one-core 测试）
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("https://sync.example.com", true),
+            BaseUrlSecurity::Ok
+        );
+        assert!(matches!(
+            SyncServerClient::validate_base_url_security("http://sync.example.com", true),
+            BaseUrlSecurity::Rejected(_)
+        ));
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("http://localhost:8787", true),
+            BaseUrlSecurity::Ok
+        );
     }
 
     #[test]

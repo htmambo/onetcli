@@ -1440,7 +1440,7 @@ mod tests {
             .as_nanos();
         let path = std::env::temp_dir().join(format!("one-core-repository-test-{unique_id}.db"));
         let conn = SqliteConnection::open(&path).unwrap();
-        conn.with_connection(|db| {
+        conn.with_connection_mut(|db| {
             run_migrations(db)?;
             Ok(())
         })

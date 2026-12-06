@@ -215,6 +215,14 @@ fn derive_key_v3(master_key: &str, salt: &[u8]) -> [u8; 32] {
     derived_key
 }
 
+/// 同步 bundle AEAD 专用密钥派生入口（6.1）。
+///
+/// 复用 V3 写入路径的 argon2id 派生与应用级 salt，从而共享派生缓存：
+/// bundle 整体加解密与逐项 params 加解密使用同一把密钥，避免重复派生开销。
+pub(crate) fn derive_sync_bundle_key(master_key: &str) -> [u8; 32] {
+    derive_key_v3(master_key, MASTER_KEY_APP_SALT_V3)
+}
+
 /// 慢路径（实际执行 Argon2id 拉伸）计数，供单测断言缓存是否命中。
 #[cfg(test)]
 static DERIVE_V3_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

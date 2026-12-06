@@ -31,6 +31,10 @@ pub enum SyncError {
     StorageError(String),
     /// 未登录
     NotLoggedIn,
+    /// 检测到旧版明文 bundle，需要显式开启迁移信任流程（6.1）
+    LegacyPlaintextBundle,
+    /// bundle 序列号回退，疑似回滚/重放攻击（6.1）
+    BundleReplayRejected,
 }
 
 impl std::fmt::Display for SyncError {
@@ -49,6 +53,12 @@ impl std::fmt::Display for SyncError {
                 write!(f, "{}", t!("CloudSync.storage_error", error = e))
             }
             SyncError::NotLoggedIn => write!(f, "{}", t!("CloudSync.not_logged_in")),
+            SyncError::LegacyPlaintextBundle => {
+                write!(f, "{}", t!("CloudSync.legacy_plaintext_bundle"))
+            }
+            SyncError::BundleReplayRejected => {
+                write!(f, "{}", t!("CloudSync.bundle_replay_rejected"))
+            }
         }
     }
 }
@@ -174,6 +184,14 @@ impl CloudSyncService {
         Ok(())
     }
 
+    /// 获取当前登录用户 ID（未登录返回空串）
+    ///
+    /// 用于 bundle AEAD 的 AAD 绑定（6.1）：owner_id 进入 AAD，
+    /// 防止 bundle 被挪到其他用户上下文下解密。
+    pub(crate) fn owner_id(&self) -> &str {
+        self.user_id.as_deref().unwrap_or("")
+    }
+
     /// 首次设置主密钥
     ///
     /// 返回需要上传到云端的配置数据
@@ -185,18 +203,20 @@ impl CloudSyncService {
             return Err(SyncError::NotLoggedIn);
         }
 
-        let verification = crypto::generate_key_verification_v1(master_key);
+        // 6.2：新配置统一生成 V3 verifier（argon2id 派生）。
+        // 旧客户端（仅支持 V1）会收到结构化的"密钥版本不支持"错误。
+        let verification = crypto::generate_key_verification_v3(master_key);
         let user_id = self.user_id.clone().unwrap_or_default();
 
         let config = CloudUserConfig {
             user_id,
             key_verification: verification,
-            key_version: 1,
+            key_version: 3,
             updated_at: current_timestamp(),
         };
 
         self.master_key = Some(Zeroizing::new(master_key.to_string()));
-        self.key_version = 1;
+        self.key_version = 3;
 
         Ok(config)
     }
@@ -521,6 +541,8 @@ impl CloudSyncService {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -584,5 +606,40 @@ mod tests {
             Some("workspace-cloud-1")
         );
         assert_eq!(plain_data.name, "测试连接");
+    }
+
+    /// 6.2：新配置 verifier 必须为 V3 格式（argon2id 派生、密钥版本 3），
+    /// 且能被 verify_master_key 验证通过、被错误密钥拒绝。
+    #[test]
+    fn setup_master_key_generates_v3_verification() {
+        let mut service = CloudSyncService::new();
+        service.set_logged_in("user-1".to_string());
+
+        let master_key = "setup-v3-master-key";
+        let config = service.setup_master_key(master_key).unwrap();
+
+        // V3 verifier 整体 base64 编码，解码后前 3 字节为 "V3:"
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let decoded = STANDARD
+            .decode(&config.key_verification)
+            .expect("verifier should be base64");
+        assert_eq!(&decoded[..3], b"V3:", "verifier must be V3 format");
+        assert_eq!(config.key_version, 3);
+        assert_eq!(service.key_version(), 3);
+
+        // 正确密钥验证通过，错误密钥拒绝
+        assert!(crypto::verify_master_key(
+            master_key,
+            &config.key_verification
+        ));
+        assert!(!crypto::verify_master_key(
+            "wrong-key",
+            &config.key_verification
+        ));
+
+        // setup 后服务处于解锁状态，可正常加解密 blob
+        assert!(service.is_unlocked());
+        let encrypted = service.encrypt_blob("roundtrip").unwrap();
+        assert_eq!(service.decrypt_blob(&encrypted).unwrap(), "roundtrip");
     }
 }

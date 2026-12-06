@@ -13,6 +13,7 @@ pub mod new_connection;
 mod omnihub_app;
 mod remote_desktop_install;
 mod saved_connection_picker;
+mod secure_file;
 mod setting_tab;
 mod settings;
 mod sync_server_theme;

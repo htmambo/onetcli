@@ -34,7 +34,9 @@ use one_core::serde_json::Value as JsonValue;
 use one_core::storage::models::StoredConnection;
 use one_core::tab_container::{TabContent, TabContentEvent};
 use rust_i18n::t;
-use sftp::{RusshSftpClient, SftpClient, TransferCancelled, TransferProgress};
+use sftp::{
+    RusshSftpClient, SftpClient, TransferCancelled, TransferProgress, is_safe_local_child_name,
+};
 use ssh::{ChannelEvent, SshChannel, SshConnectConfig, SshSessionManager};
 use std::collections::VecDeque;
 #[cfg(unix)]
@@ -2643,6 +2645,13 @@ impl SftpView {
         let mut has_conflict = false;
 
         for entry in &selected_entries {
+            if !is_safe_local_child_name(&entry.name) {
+                window.push_notification(
+                    Notification::error(format!("拒绝不安全的远端文件名: {}", entry.name)),
+                    cx,
+                );
+                return;
+            }
             let conflict = local_names.contains(&entry.name);
             if conflict {
                 has_conflict = true;

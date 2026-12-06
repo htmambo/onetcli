@@ -4,7 +4,7 @@
 仓库当前存在一批历史 clippy 告警，整体 `-D warnings` 会让 CI 立刻变红，
 起不到门禁作用。本脚本只拦截**本次改动行**上新引入的告警：
 
-1. 用 `git diff -U0` 算出相对基线分支的改动行区间；
+1. 用 merge base 与工作树的 `git diff -U0` 算出改动行区间（含未提交改动）；
 2. 跑 `cargo clippy --workspace --all-targets --message-format=json`；
 3. 把每条告警的主 span 行号映射回文件，若落在改动行区间内则判为新增告警。
 
@@ -36,12 +36,12 @@ GATED_PREFIXES = ("main/", "crates/")
 # 豁免的 lint 名单文件：每行一个 lint code（# 开头为注释）
 IGNORE_FILE = Path(__file__).resolve().parent / "clippy-ignore.txt"
 
-# 历史告警基线：每行 "<相对路径>:<lint code>"，表示该文件该类告警已存量
+# 历史告警基线：每行 "<相对路径>:<lint code>:<行号>"，表示该文件该行该类告警已存量
 BASELINE_FILE = Path(__file__).resolve().parent / "clippy-baseline.txt"
 
 
 def load_ignored_codes() -> set[str]:
-    """读取豁免名单。"""
+    """读取豁免名单（统一为带 clippy:: 前缀的 code）。"""
     codes: set[str] = set()
     if not IGNORE_FILE.is_file():
         return codes
@@ -49,13 +49,14 @@ def load_ignored_codes() -> set[str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        codes.add(line)
+        # 兼容裸名称写法：clippy 的 code 统一带 clippy:: 前缀
+        codes.add(line if line.startswith("clippy::") else f"clippy::{line}")
     return codes
 
 
-def load_baseline() -> set[tuple[str, str]]:
+def load_baseline() -> set[tuple[str, str, int]]:
     """读取历史告警基线。"""
-    entries: set[tuple[str, str]] = set()
+    entries: set[tuple[str, str, int]] = set()
     if not BASELINE_FILE.is_file():
         return entries
     for raw in BASELINE_FILE.read_text(encoding="utf-8").splitlines():
@@ -64,9 +65,15 @@ def load_baseline() -> set[tuple[str, str]]:
             continue
         if ":" not in line:
             continue
-        # lint code 形如 clippy::expect_used，必须按首个冒号切分
-        path, _, code = line.partition(":")
-        entries.add((path, code))
+        # 新格式必须包含行号：<path>:<lint code>:<line>。
+        # lint code 自身含 "::"（如 clippy::expect_used），因此先用第一个冒号
+        # 切出路径（路径不含冒号），再用最后一个冒号切出行号。
+        # 旧的两段格式解析后行号不是数字，会被整行忽略。
+        path, rest = line.split(":", 1)
+        code, _, line_no = rest.rpartition(":")
+        if not code or not line_no.isdigit():
+            continue
+        entries.add((path, code, int(line_no)))
     return entries
 
 
@@ -95,11 +102,14 @@ def resolve_base() -> str | None:
     return None
 
 
-def require_merge_base(base: str) -> None:
-    """确认能取到 merge base。
+def require_merge_base(base: str) -> str:
+    """确认能取到 merge base，并返回该提交。
 
     浅克隆（fetch-depth=1）拿不到 merge base，三点语法会退化成两棵树直接比较，
     门禁范围会失真。这里直接报错，提示 CI 需要完整克隆。
+
+    返回 merge base 提交哈希：后续差异统一计算 `<merge-base>` 与**工作树**的差，
+    因此未提交的本地改动同样会被门禁覆盖（CI 中工作树等于 HEAD，行为不变）。
     """
     proc = subprocess.run(
         ["git", "merge-base", base, "HEAD"],
@@ -113,12 +123,13 @@ def require_merge_base(base: str) -> None:
             "[check-clippy-diff] 请用完整历史克隆（CI 中 actions/checkout 设置 fetch-depth: 0）。\n"
         )
         raise SystemExit(2)
+    return proc.stdout.strip()
 
 
-def changed_lines(base: str) -> dict[str, set[int]]:
-    """返回 {相对路径: 改动后的行号集合}。"""
+def changed_lines(merge_base: str) -> dict[str, set[int]]:
+    """返回 {相对路径: 改动后的行号集合}（相对 merge base，含未提交改动）。"""
     proc = subprocess.run(
-        ["git", "diff", "-U0", "--no-color", f"{base}...HEAD", "--", "main", "crates"],
+        ["git", "diff", "-U0", "--no-color", merge_base, "--", "main", "crates"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -179,9 +190,9 @@ def iter_clippy_messages(path: Path):
 
 
 def write_baseline(json_path: Path) -> int:
-    """把当前 clippy 结果写成基线文件。"""
-    entries: set[tuple[str, str]] = set()
-    for _level, message, file_name, _line_start in iter_clippy_messages(json_path):
+    """把当前 clippy 结果写成基线文件（含行号）。"""
+    entries: set[tuple[str, str, int]] = set()
+    for _level, message, file_name, line_start in iter_clippy_messages(json_path):
         rel = Path(file_name).as_posix()
         if rel.startswith("./"):
             rel = rel[2:]
@@ -191,12 +202,13 @@ def write_baseline(json_path: Path) -> int:
         code_text = code.get("code") if isinstance(code, dict) else None
         if not code_text:
             continue
-        entries.add((rel, code_text))
+        entries.add((rel, code_text, line_start))
 
-    lines = [f"{path}:{code}" for path, code in sorted(entries)]
+    lines = [f"{path}:{code}:{line}" for path, code, line in sorted(entries)]
     header = [
         "# clippy 历史告警基线",
-        "# 格式：<相对路径>:<lint code>；命中基线的告警不再阻断差异门禁。",
+        "# 格式：<相对路径>:<lint code>:<行号>；命中基线的告警不再阻断差异门禁。",
+        "# 行号会随源码变动失效（失效即按新增告警处理），因此基线只应覆盖确属历史存量的告警。",
         "# 维护：cargo clippy --workspace --all-targets --message-format=json > clippy.json",
         "#       python3 scripts/check_clippy_diff.py --write-baseline clippy.json",
         "",
@@ -230,8 +242,8 @@ def main() -> int:
         sys.stderr.write("[check-clippy-diff] 未能确定基线引用，跳过差异门禁。\n")
         return 0
 
-    require_merge_base(base)
-    touched = changed_lines(base)
+    merge_base = require_merge_base(base)
+    touched = changed_lines(merge_base)
     if not touched:
         print("[check-clippy-diff] 本次改动未涉及 Rust 文件，跳过差异门禁。")
         return 0
@@ -253,7 +265,7 @@ def main() -> int:
         code_text = code.get("code") if isinstance(code, dict) else None
         if code_text and code_text in ignored_codes:
             continue
-        if code_text and (rel, code_text) in baseline:
+        if code_text and (rel, code_text, line_start) in baseline:
             continue
         rendered = message.get("rendered") or message.get("message") or ""
         violations.append((level, rel, line_start, code_text, rendered.strip()))

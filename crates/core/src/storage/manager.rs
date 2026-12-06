@@ -1,5 +1,5 @@
 use super::connection::SqliteConnection;
-use super::migration::run_migrations;
+use super::migration::run_migrations_with_backup;
 use super::runtime_paths::get_db_path;
 use anyhow::Result;
 use dashmap::DashMap;
@@ -36,11 +36,16 @@ impl StorageManager {
 
     /// 使用指定路径创建存储管理器（用于测试隔离）
     pub fn with_path(db_path: &std::path::Path) -> Result<Self> {
-        std::fs::create_dir_all(db_path.parent().unwrap())?;
+        let parent = db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let conn = SqliteConnection::open(db_path)?;
 
-        conn.with_connection(|c| {
-            run_migrations(c)?;
+        // 迁移前在同一数据目录做一致性备份（存在未应用迁移时才触发）
+        let backup_dir = parent.join("pre-migration-backups");
+        conn.with_connection_mut(|c| {
+            run_migrations_with_backup(c, &backup_dir)?;
             Ok(())
         })?;
 
@@ -85,7 +90,7 @@ impl Clone for StorageManager {
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("系统时间不应早于 UNIX 纪元")
+        .unwrap_or_default()
         .as_secs() as i64
 }
 

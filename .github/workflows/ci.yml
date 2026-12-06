@@ -62,6 +62,7 @@ jobs:
         env:
           CLIPPY_DIFF_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          python3 scripts/test_check_clippy_diff.py
           python3 scripts/check_clippy_diff.py clippy.json
       - name: Focused checks (macOS)
         # 测试统一由下方 `cargo test --all` 覆盖，这里只做快速编译检查，
@@ -101,6 +102,31 @@ jobs:
         run: cargo audit --deny warnings
       - name: cargo deny (license + advisory + ban)
         run: cargo deny check
+
+  sync-server-ci:
+    name: Sync Server CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sync_server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: sync_server/package-lock.json
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Type check and web build
+        run: npm run check
+      - name: Test
+        run: npm test --workspace server
+      - name: Build
+        run: npm run build
+      - name: Production dependency audit
+        run: npm audit --omit=dev
 
   experiences-ci:
     # S9：把 AGENTS.md 中"已验证经验"沉淀的若干检查 CI 化。

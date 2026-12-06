@@ -109,8 +109,8 @@ pub fn build_local_forwarding_request(
         .context("failed to parse referenced SSH params")?;
 
     let mut ssh_config = ssh_params.to_connect_config();
-    // 非交互路径暂无确认 UI，保持自动学习
-    ssh_config.auto_learn_unknown_hosts = true;
+    // 非交互路径没有指纹确认 UI；未知主机必须拒绝，不能自动学习。
+    ssh_config.auto_learn_unknown_hosts = false;
 
     Ok(LocalForwardingRequest {
         ssh_config,
@@ -147,8 +147,8 @@ pub fn build_dynamic_forwarding_request(
         .context("failed to parse referenced SSH params")?;
 
     let mut ssh_config = ssh_params.to_connect_config();
-    // 非交互路径暂无确认 UI，保持自动学习
-    ssh_config.auto_learn_unknown_hosts = true;
+    // 非交互路径没有指纹确认 UI；未知主机必须拒绝，不能自动学习。
+    ssh_config.auto_learn_unknown_hosts = false;
 
     Ok(DynamicForwardingRequest {
         ssh_config,

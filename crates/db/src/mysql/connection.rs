@@ -14,8 +14,8 @@ use tracing::{debug, error, info};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
-    ExecOptions, ExecResult, QueryColumnMeta, QueryResult, SqlErrorInfo, SqlResult, SqlSource,
-    apply_query_max_rows,
+    ExecOptions, ExecResult, QueryColumnMeta, QueryResult, RowCap, SqlErrorInfo, SqlResult,
+    SqlSource, apply_query_max_rows,
 };
 use crate::rustls_provider::ensure_rustls_crypto_provider;
 use crate::ssh_tunnel::{resolve_connection_target, resolve_tunnel_destination};
@@ -280,6 +280,7 @@ impl MysqlDbConnection {
         mut query_result: mysql_async::QueryResult<'a, 't, P>,
         sql: String,
         elapsed_ms: u128,
+        max_rows: Option<usize>,
     ) -> Result<SqlResult, DbError>
     where
         P: Protocol,
@@ -310,17 +311,32 @@ impl MysqlDbConnection {
             })
             .collect();
 
+        // 游标级行数上限：最多物化 N 行、最多读取 N+1 行。
+        // 上游注入的是探针 LIMIT N+1（见 apply_query_max_rows），
+        // 第 N+1 行可达，truncated 由 RowCap 派生。
+        //
+        // 提前 break 后残留结果集的清理（mysql_async 0.36.1 已从源码核实）：
+        // QueryResult 持有的是对连接的借用，drop 不会动连接；同一条连接
+        // 发送下一条命令前，`Conn::write_command` 会先调 `clean_dirty()`
+        // （conn/mod.rs）→ `drop_result()` 把剩余行排空——连接协议状态
+        // 安全，后续查询不受污染。代价：服务端仍会推送剩余行，省的是
+        // 客户端物化内存，不省网络 I/O。
+        let mut cap = RowCap::new(max_rows);
         let mut all_rows = Vec::new();
         while let Some(row) = query_result
             .next()
             .await
             .map_err(|e| DbError::query_with_source("failed to fetch row", e))?
         {
+            if !cap.admit() {
+                break;
+            }
             let row_data: Vec<Option<String>> = (0..row.len())
                 .map(|i| Self::extract_value(&row[i]))
                 .collect();
             all_rows.push(row_data);
         }
+        let truncated = cap.truncated();
 
         Ok(SqlResult::Query(QueryResult {
             sql,
@@ -328,10 +344,15 @@ impl MysqlDbConnection {
             column_meta,
             rows: all_rows,
             elapsed_ms,
+            truncated,
         }))
     }
 
-    async fn execute_single(conn: &mut Conn, sql: &str) -> Result<SqlResult, DbError> {
+    async fn execute_single(
+        conn: &mut Conn,
+        sql: &str,
+        max_rows: Option<usize>,
+    ) -> Result<SqlResult, DbError> {
         let start = Instant::now();
         let sql_string = sql.to_string();
         let sql_preview = if sql.len() > 1000 {
@@ -345,7 +366,7 @@ impl MysqlDbConnection {
             Ok(query_result) => {
                 let elapsed_ms = start.elapsed().as_millis();
                 debug!("[MySQL] Query submitted successfully, processing result...");
-                Self::process_query_result(query_result, sql_string, elapsed_ms).await
+                Self::process_query_result(query_result, sql_string, elapsed_ms, max_rows).await
             }
             Err(e) => {
                 error!(
@@ -534,8 +555,13 @@ impl DbConnection for MysqlDbConnection {
                 let result = match tx.query_iter(sql_to_execute).await {
                     Ok(query_result) => {
                         let elapsed_ms = start.elapsed().as_millis();
-                        match Self::process_query_result(query_result, sql.to_string(), elapsed_ms)
-                            .await
+                        match Self::process_query_result(
+                            query_result,
+                            sql.to_string(),
+                            elapsed_ms,
+                            options.max_rows,
+                        )
+                        .await
                         {
                             Ok(result) => result,
                             Err(e) => {
@@ -609,7 +635,8 @@ impl DbConnection for MysqlDbConnection {
                     options.max_rows,
                     plugin.is_query_statement(sql),
                 );
-                let result = Self::execute_single(conn, sql_to_execute.as_ref()).await?;
+                let result =
+                    Self::execute_single(conn, sql_to_execute.as_ref(), options.max_rows).await?;
 
                 let is_error = result.is_error();
                 if is_error {
@@ -647,7 +674,9 @@ impl DbConnection for MysqlDbConnection {
         debug!("[MySQL] query() called");
         let mut guard = self.conn.lock().await;
         let conn = guard.as_mut().ok_or(DbError::NotConnected)?;
-        Self::execute_single(conn, query).await
+        // 有意无界：query() 服务导出与表数据分页，不得加帽
+        // （max_rows 由上层 exec 路径的 ExecOptions 携带，见 RowCap 语义）。
+        Self::execute_single(conn, query, None).await
     }
 
     async fn current_database(&self) -> Result<Option<String>, DbError> {
@@ -762,8 +791,13 @@ impl DbConnection for MysqlDbConnection {
                     {
                         Ok(query_result) => {
                             let elapsed_ms = start.elapsed().as_millis();
-                            match Self::process_query_result(query_result, sql.clone(), elapsed_ms)
-                                .await
+                            match Self::process_query_result(
+                                query_result,
+                                sql.clone(),
+                                elapsed_ms,
+                                options.max_rows,
+                            )
+                            .await
                             {
                                 Ok(result) => result,
                                 Err(e) => {
@@ -799,6 +833,8 @@ impl DbConnection for MysqlDbConnection {
                         current, result, bytes_read, total_size,
                     );
                     if sender.send(progress).await.is_err() {
+                        // 接收端关闭视为取消，事务型流式执行必须回滚已执行前缀。
+                        has_error = true;
                         break;
                     }
 
@@ -808,9 +844,19 @@ impl DbConnection for MysqlDbConnection {
                 }
 
                 if has_error {
-                    let _ = tx.rollback().await;
+                    tx.rollback().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to rollback streaming transaction",
+                            e,
+                        )
+                    })?;
                 } else {
-                    let _ = tx.commit().await;
+                    tx.commit().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to commit streaming transaction",
+                            e,
+                        )
+                    })?;
                 }
             } else {
                 while let Some(stmt_result) = parser.next() {
@@ -849,6 +895,7 @@ impl DbConnection for MysqlDbConnection {
                             plugin.is_query_statement(&sql),
                         )
                         .as_ref(),
+                        options.max_rows,
                     )
                     .await
                     {
@@ -933,8 +980,13 @@ impl DbConnection for MysqlDbConnection {
                     {
                         Ok(query_result) => {
                             let elapsed_ms = start.elapsed().as_millis();
-                            match Self::process_query_result(query_result, sql.clone(), elapsed_ms)
-                                .await
+                            match Self::process_query_result(
+                                query_result,
+                                sql.clone(),
+                                elapsed_ms,
+                                options.max_rows,
+                            )
+                            .await
                             {
                                 Ok(result) => result,
                                 Err(e) => {
@@ -968,6 +1020,8 @@ impl DbConnection for MysqlDbConnection {
 
                     let progress = StreamingProgress::new(current, total, result);
                     if sender.send(progress).await.is_err() {
+                        // 接收端关闭视为取消，事务型流式执行必须回滚已执行前缀。
+                        has_error = true;
                         break;
                     }
 
@@ -977,9 +1031,19 @@ impl DbConnection for MysqlDbConnection {
                 }
 
                 if has_error {
-                    let _ = tx.rollback().await;
+                    tx.rollback().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to rollback streaming transaction",
+                            e,
+                        )
+                    })?;
                 } else {
-                    let _ = tx.commit().await;
+                    tx.commit().await.map_err(|e| {
+                        DbError::transaction_with_source(
+                            "failed to commit streaming transaction",
+                            e,
+                        )
+                    })?;
                 }
             } else {
                 for (index, sql) in statements.into_iter().enumerate() {
@@ -995,6 +1059,7 @@ impl DbConnection for MysqlDbConnection {
                             plugin.is_query_statement(&sql),
                         )
                         .as_ref(),
+                        options.max_rows,
                     )
                     .await
                     {

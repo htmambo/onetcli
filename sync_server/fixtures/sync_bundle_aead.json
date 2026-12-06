@@ -1,0 +1,63 @@
+{
+  "$comment": "6.3 共享测试向量：BlobVault 同步 bundle AEAD 信封（V2）与主密钥 verifier（V1/V3）。向量由 Rust 实现（crates/core）一次性生成，随机 nonce/salt 已固化；任何实现只要按协议实现即可通过 Rust 与 Web 两侧测试。密钥均为 fixture 测试值，非真实凭据。",
+  "format_version": 1,
+  "bundle_aead": {
+    "master_key": "fixture-test-master-key-01",
+    "owner_id": "fixture-user-a",
+    "bundle_key": "omnihub-vault.bundle",
+    "aad_prefix": "omnihub.sync-bundle.v2",
+    "envelope_prefix": "OMNIHUB_SYNC_BUNDLE:V2:",
+    "plaintext": {
+      "meta": {
+        "version": 1,
+        "timestamp": 1720000000,
+        "type_timestamps": { "connection": 1720000000 },
+        "sequence": 3
+      },
+      "connections": [],
+      "workspaces": [],
+      "certificates": []
+    },
+    "valid_v2_envelope": "OMNIHUB_SYNC_BUNDLE:V2:aT9qotHInaQHS/LrHQlieAmJT2Tvcq0MbGEpgGPRAzHQU3ooMhlwc5m03TvCgb6MTiLtn3Awpx5ccGD/ie8o18VYP4bXgR9MoPZUO50AFcNs9qSaJ/PoZKQAWZIigyoZ3/a8+BrHGfpBwkr01emCHRHGfXCSGELgdkSz6k/9zJGdRkAlZXbk9mF8hJQhhtwcTnGEpx6eaRbigvXRuTdkpyNlbI1J8rktJtTRPXKidrKOyHy4NA==",
+    "negative": {
+      "wrong_master_key": "fixture-wrong-master-key",
+      "wrong_owner_id": "fixture-user-b",
+      "wrong_bundle_key": "other-bundle.key",
+      "unsupported_envelope": "OMNIHUB_SYNC_BUNDLE:V9:AAAA",
+      "malformed_envelope": "OMNIHUB_SYNC_BUNDLE:V2:!!!not-base64!!!"
+    },
+    "expected": {
+      "decrypt_plaintext": {
+        "meta": {
+          "version": 1,
+          "timestamp": 1720000000,
+          "type_timestamps": { "connection": 1720000000 },
+          "sequence": 3
+        },
+        "connections": [],
+        "workspaces": [],
+        "certificates": []
+      },
+      "replay_case": {
+        "$comment": "云端 sequence 小于本地 last_seen 时必须拒绝（防回滚/重放）",
+        "cloud_sequence": 3,
+        "local_last_seen": 5,
+        "must_reject": true
+      }
+    }
+  },
+  "key_verification": {
+    "master_key": "fixture-test-master-key-01",
+    "magic": "ONEHUB_KEY_VERIFY_V1",
+    "verifier_v3": "VjM6+YIMXOKxOz3i59MShPORZ24x7iObir0tzkfA/mFNLZKyyPo3Wi3QrS3LVEELAK4LWz/Cl/1GugfiOhecmEG6iA==",
+    "verifier_v1": "2qcxomjd+Y8a9+h/jPO2v2MA+sPIxn/bz07G6zkp8GcQJoJ5khusKXuAMVSb4xgw",
+    "negative": {
+      "wrong_master_key": "fixture-wrong-master-key",
+      "unsupported_version": "VjQ6q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur"
+    },
+    "expected": {
+      "v3_layout": "base64('V3:' + salt(16) + nonce(12) + ciphertext)，argon2id(m=19456KiB,t=2,p=1,hashLength=32)，盐为逐条随机值",
+      "v1_layout": "base64(nonce(12) + ciphertext)，SHA-256(master_key + 'onehub_password_encryption_salt_v1')"
+    }
+  }
+}

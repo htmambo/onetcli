@@ -43,7 +43,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     }
 
     try {
-      const result = app.authService.register(parsed.data.email, parsed.data.password);
+      const result = await app.authService.register(parsed.data.email, parsed.data.password);
       return {
         data: result,
       };
@@ -59,7 +59,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     }
 
     try {
-      const result = app.authService.login(parsed.data.email, parsed.data.password);
+      const result = await app.authService.login(parsed.data.email, parsed.data.password);
       return {
         data: result,
       };
@@ -109,7 +109,12 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     }
 
     try {
-      app.authService.changePassword(request.authUser!.id, parsed.data.currentPassword, parsed.data.nextPassword);
+      await app.authService.changePassword(
+        request.authUser!.id,
+        parsed.data.currentPassword,
+        parsed.data.nextPassword,
+        request.authTokenHash!,
+      );
       return {
         data: {
           success: true,

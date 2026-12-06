@@ -2,7 +2,7 @@
 
 ## 活跃任务 (Active)
 
-（暂无）
+- 🔄 [项目深度审计整改与优化实施计划](Active/PROJECT_AUDIT_REMEDIATION_PLAN.md) - 开始于 2026-12-06（工程护栏 → 数据完整性 → 安全与并发 → 性能 → 工程治理；实施中）
 
 ## 已完成任务 (Archive)
 

@@ -1681,6 +1681,8 @@ impl HomePage {
         let settings = AppSettings::global(cx);
         let backend_type = settings.sync_backend_type.clone();
         let backend = one_core::cloud_sync::create_backend(&backend_type);
+        // 6.1：旧版明文 bundle 显式迁移信任开关（默认关闭）
+        let allow_legacy_bundle_migration = settings.sync_allow_legacy_bundle_migration;
         let engine = match backend_type.as_str() {
             "github_gist" => {
                 let vault = Self::github_gist_vault(&settings, cx);
@@ -1702,7 +1704,8 @@ impl HomePage {
             }
             "webdav" => SyncEngine::new(cloud_client, sync_service, storage).with_backend(backend),
             _ => SyncEngine::new(cloud_client, sync_service, storage).with_backend(backend),
-        };
+        }
+        .with_allow_legacy_bundle_migration(allow_legacy_bundle_migration);
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let result = engine.sync().await;
@@ -2143,6 +2146,8 @@ impl HomePage {
         let settings = AppSettings::global(cx);
         let backend_type = settings.sync_backend_type.clone();
         let backend = one_core::cloud_sync::create_backend(&backend_type);
+        // 6.1：旧版明文 bundle 显式迁移信任开关（默认关闭）
+        let allow_legacy_bundle_migration = settings.sync_allow_legacy_bundle_migration;
         let engine = match backend_type.as_str() {
             "github_gist" => {
                 let vault = Self::github_gist_vault(&settings, cx);
@@ -2164,7 +2169,8 @@ impl HomePage {
             }
             "webdav" => SyncEngine::new(cloud_client, sync_service, storage).with_backend(backend),
             _ => SyncEngine::new(cloud_client, sync_service, storage).with_backend(backend),
-        };
+        }
+        .with_allow_legacy_bundle_migration(allow_legacy_bundle_migration);
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             // 使用策略映射应用冲突解决方案

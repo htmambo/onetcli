@@ -491,7 +491,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("应创建临时目录");
         let db_path = temp_dir.path().join("llm-provider-delete.db");
         let conn = SqliteConnection::open(&db_path).expect("应打开测试数据库");
-        conn.with_connection(|db| {
+        conn.with_connection_mut(|db| {
             run_migrations(db)?;
             Ok(())
         })
@@ -550,7 +550,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("应创建临时目录");
         let db_path = temp_dir.path().join("llm-provider-legacy-alias.db");
         let conn = SqliteConnection::open(&db_path).expect("应打开测试数据库");
-        conn.with_connection(|db| {
+        conn.with_connection_mut(|db| {
             run_migrations(db)?;
             Ok(())
         })

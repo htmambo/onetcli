@@ -5939,6 +5939,7 @@ mod tests {
             column_meta: vec![],
             rows: vec![],
             elapsed_ms: 1,
+            truncated: false,
         })];
         assert!(!results_may_have_written(&results));
     }

@@ -193,7 +193,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&db_path);
         let conn = SqliteConnection::open_with_pool_size(&db_path, 1).expect("open sqlite");
-        conn.with_connection(|conn| run_migrations(conn))
+        conn.with_connection_mut(|conn| run_migrations(conn))
             .expect("run migrations");
         SftpFavoritePathRepository::new(conn)
     }

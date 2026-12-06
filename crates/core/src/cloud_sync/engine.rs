@@ -73,6 +73,11 @@ pub struct SyncEngine {
     pub(crate) handlers: Vec<Box<dyn SyncHandler>>,
     /// Blob 存储后端（可选，WebDAV/S3 等）
     pub(crate) blob_vault: Option<Arc<dyn BlobVault>>,
+    /// 是否允许迁移旧版明文 bundle（6.1 显式迁移信任开关，默认关闭）
+    ///
+    /// 关闭时检测到旧版明文 bundle 会返回结构化错误 `LegacyPlaintextBundle`；
+    /// 开启时接受旧明文数据并立即以 V2 AEAD 信封重加密上传。
+    pub(crate) allow_legacy_bundle_migration: bool,
     /// 同步后端策略
     backend: Arc<dyn SyncBackend>,
 }
@@ -102,6 +107,7 @@ impl SyncEngine {
                 Box::new(ConnectionSyncHandler),
             ],
             blob_vault: None,
+            allow_legacy_bundle_migration: false,
             backend: Arc::new(super::sync_backend::SyncServerBackend),
         }
     }
@@ -109,6 +115,12 @@ impl SyncEngine {
     /// 设置可选的 Blob 存储后端
     pub fn with_opt_blob_vault(mut self, vault: Option<Arc<dyn BlobVault>>) -> Self {
         self.blob_vault = vault;
+        self
+    }
+
+    /// 设置旧版明文 bundle 显式迁移信任开关（默认关闭，见 6.1）
+    pub fn with_allow_legacy_bundle_migration(mut self, enabled: bool) -> Self {
+        self.allow_legacy_bundle_migration = enabled;
         self
     }
 

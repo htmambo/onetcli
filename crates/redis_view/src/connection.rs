@@ -504,8 +504,8 @@ impl RedisConnectionImpl {
             proxy: None,
             keyboard_interactive_responder: None,
             auto_accept_new_keys: false,
-            // 非交互路径暂无确认 UI，保持自动学习
-            auto_learn_unknown_hosts: true,
+            // 非交互路径没有指纹确认 UI；未知主机必须拒绝，不能自动学习。
+            auto_learn_unknown_hosts: false,
         };
 
         let tunnel_result = timeout(

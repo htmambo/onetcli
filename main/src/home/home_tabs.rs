@@ -730,12 +730,19 @@ impl HomePage {
             None
         };
         let title = conn.name.clone();
+        // 剪贴板自动同步默认关闭（安全默认），由设置页显式开启。
+        let auto_clipboard = if cx.has_global::<AppSettings>() {
+            AppSettings::global(cx).remote_desktop_auto_clipboard
+        } else {
+            false
+        };
         let view = cx.new(|cx| {
             RemoteDesktopView::new(
                 RemoteDesktopViewConfig {
                     options,
                     title,
                     tab_index,
+                    auto_clipboard,
                 },
                 cx,
             )

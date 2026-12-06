@@ -136,6 +136,17 @@ struct UpdateSyncItemRequest<'a> {
     deleted_at: Option<String>,
 }
 
+/// sync_server 根地址安全校验结果（6.5）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseUrlSecurity {
+    /// 校验通过（HTTPS，或 HTTP 但目标是回环地址）
+    Ok,
+    /// 校验通过但目标是非回环地址的明文 HTTP（凭据/数据明文传输）
+    InsecureHttpWarning,
+    /// 校验不通过（URL 无效，或严格 HTTPS 模式下拒绝明文 HTTP）
+    Rejected(String),
+}
+
 /// sync_server 客户端
 pub struct SyncServerClient {
     base_url: RwLock<String>,
@@ -179,6 +190,62 @@ impl SyncServerClient {
         match Url::parse(&normalized) {
             Ok(url) => matches!(url.scheme(), "http" | "https") && url.has_host(),
             Err(_) => false,
+        }
+    }
+
+    /// 判断 URL 主机是否为回环地址（localhost / 127.0.0.0-127.255.255.255 / ::1）
+    ///
+    /// 仅接受精确 `localhost` 与 IP 字面量：`*.localhost` 依赖 RFC 6761 解析语义，
+    /// 在未特判该后缀的解析环境（搜索域/通配 DNS）下可解析到远端主机，
+    /// 放行明文 HTTP 会把主密钥明文送出网，故不放行。
+    fn is_loopback_host(url: &Url) -> bool {
+        match url.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            // IPv4-mapped IPv6（如 ::ffff:127.0.0.1）按映射后的 IPv4 判定
+            Some(url::Host::Ipv6(ip)) => {
+                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
+            }
+            None => false,
+        }
+    }
+
+    /// sync_server 根地址安全校验（6.5）
+    ///
+    /// - `strict_https`：严格 HTTPS 模式。开启后非回环地址的明文 HTTP 直接拒绝；
+    ///   关闭时仅返回警告（`InsecureHttpWarning`），由调用方决定是否提示用户。
+    /// - 回环地址（localhost / 127.x / ::1）始终允许 HTTP（本地开发/自托管网关）。
+    /// - 主密钥、访问令牌等敏感数据经此通道明文传输的风险对非回环 HTTP 不可接受。
+    pub fn validate_base_url_security(value: &str, strict_https: bool) -> BaseUrlSecurity {
+        let normalized = Self::normalize_base_url(value);
+        if normalized.is_empty() {
+            return BaseUrlSecurity::Rejected("地址不能为空".to_string());
+        }
+
+        let Ok(url) = Url::parse(&normalized) else {
+            return BaseUrlSecurity::Rejected("URL 格式无效".to_string());
+        };
+
+        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+            return BaseUrlSecurity::Rejected("仅支持 http/https 且必须包含主机名".to_string());
+        }
+
+        if url.scheme() == "https" {
+            return BaseUrlSecurity::Ok;
+        }
+
+        // 明文 HTTP：仅回环地址放行
+        if Self::is_loopback_host(&url) {
+            return BaseUrlSecurity::Ok;
+        }
+
+        if strict_https {
+            BaseUrlSecurity::Rejected(
+                "严格 HTTPS 模式已开启：非回环地址不允许使用明文 HTTP（同步凭据与数据会明文传输）"
+                    .to_string(),
+            )
+        } else {
+            BaseUrlSecurity::InsecureHttpWarning
         }
     }
 
@@ -1005,5 +1072,73 @@ mod tests {
         assert!(!SyncServerClient::is_valid_base_url(""));
         assert!(!SyncServerClient::is_valid_base_url("127.0.0.1:8787"));
         assert!(!SyncServerClient::is_valid_base_url("ftp://example.com"));
+    }
+
+    #[test]
+    fn validate_base_url_security_accepts_https_and_loopback_http() {
+        use super::BaseUrlSecurity;
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("https://example.com", false),
+            BaseUrlSecurity::Ok
+        );
+        // 回环地址 HTTP 始终放行
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("http://localhost:8787", false),
+            BaseUrlSecurity::Ok
+        );
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("http://127.0.0.1:8787", true),
+            BaseUrlSecurity::Ok
+        );
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("http://[::1]:8787", true),
+            BaseUrlSecurity::Ok
+        );
+        // IPv4-mapped IPv6 回环（::ffff:127.0.0.1）按映射后的 IPv4 判定
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("http://[::ffff:127.0.0.1]:8787", true),
+            BaseUrlSecurity::Ok
+        );
+        // *.localhost 不再按回环放行：在未特判 RFC 6761 的解析环境下
+        // 可能解析到远端主机（宽松模式降级为警告，严格模式拒绝）
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("http://myapp.localhost", false),
+            BaseUrlSecurity::InsecureHttpWarning
+        );
+        assert!(matches!(
+            SyncServerClient::validate_base_url_security("http://myapp.localhost", true),
+            BaseUrlSecurity::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn validate_base_url_security_warns_on_plain_http_without_strict() {
+        use super::BaseUrlSecurity;
+        assert_eq!(
+            SyncServerClient::validate_base_url_security("http://sync.example.com", false),
+            BaseUrlSecurity::InsecureHttpWarning
+        );
+        // 严格模式下同一地址被拒绝
+        assert!(matches!(
+            SyncServerClient::validate_base_url_security("http://sync.example.com", true),
+            BaseUrlSecurity::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn validate_base_url_security_rejects_invalid_input() {
+        use super::BaseUrlSecurity;
+        assert!(matches!(
+            SyncServerClient::validate_base_url_security("", false),
+            BaseUrlSecurity::Rejected(_)
+        ));
+        assert!(matches!(
+            SyncServerClient::validate_base_url_security("127.0.0.1:8787", false),
+            BaseUrlSecurity::Rejected(_)
+        ));
+        assert!(matches!(
+            SyncServerClient::validate_base_url_security("ftp://example.com", false),
+            BaseUrlSecurity::Rejected(_)
+        ));
     }
 }

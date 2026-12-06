@@ -50,6 +50,56 @@ fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// 下载先写同目录临时文件，成功后再原子替换目标。
+/// 失败或取消时保留旧目标，并清理临时文件。
+struct AtomicDownloadTarget {
+    final_path: std::path::PathBuf,
+    temp_path: std::path::PathBuf,
+    committed: bool,
+}
+
+impl AtomicDownloadTarget {
+    fn new(final_path: &str) -> Self {
+        let path = std::path::Path::new(final_path);
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_name = format!(
+            ".{}.omnihub-download-{}-{nonce}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download"),
+            std::process::id(),
+        );
+        Self {
+            final_path: path.to_path_buf(),
+            temp_path: path.with_file_name(temp_name),
+            committed: false,
+        }
+    }
+
+    fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    async fn commit(&mut self) -> Result<()> {
+        tokio::fs::rename(&self.temp_path, &self.final_path)
+            .await
+            .map_err(|e| anyhow!("Failed to replace local file: {}", e))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicDownloadTarget {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
 struct SftpHandler {
     host: String,
     port: u16,
@@ -329,7 +379,8 @@ impl RusshSftpClient {
             .map_err(|e| anyhow!("Failed to open remote file {}: {}", remote_path, e))?;
         let file_handle = handle_result.handle;
 
-        let local_file = File::create(local_path)
+        let target = AtomicDownloadTarget::new(local_path);
+        let local_file = File::create(target.temp_path())
             .await
             .map_err(|e| anyhow!("Failed to create local file {}: {}", local_path, e))?;
         let mut writer = BufWriter::with_capacity(BUFFER_SIZE, local_file);
@@ -338,7 +389,8 @@ impl RusshSftpClient {
         let total_chunks = total_size.div_ceil(chunk_size);
 
         let semaphore = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(MAX_INFLIGHT_REQUESTS);
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<(u64, Result<Vec<u8>, String>)>(MAX_INFLIGHT_REQUESTS);
 
         // 生产者：发起所有并发读请求
         let raw_for_producer = Arc::clone(&raw_session);
@@ -374,13 +426,14 @@ impl RusshSftpClient {
 
                     match result {
                         Ok(data) => {
-                            let _ = tx.send((offset, data.data)).await;
+                            let _ = tx.send((offset, Ok(data.data))).await;
                         }
                         Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                            let _ = tx.send((offset, Vec::new())).await;
+                            let _ = tx.send((offset, Ok(Vec::new()))).await;
                         }
-                        Err(_e) => {
-                            let _ = tx.send((offset, Vec::new())).await;
+                        Err(error) => {
+                            // 非 EOF 错误必须终止下载，不能伪装成空块后推进 offset。
+                            let _ = tx.send((offset, Err(error.to_string()))).await;
                         }
                     }
                 });
@@ -396,15 +449,25 @@ impl RusshSftpClient {
         let mut last_update = Instant::now();
         let start_time = Instant::now();
 
-        while let Some((offset, data)) = rx.recv().await {
+        while let Some((offset, chunk)) = rx.recv().await {
             ensure_not_cancelled(&cancelled)?;
+
+            let data = match chunk {
+                Ok(data) => data,
+                Err(error) => {
+                    // 提前终止生产者并保留已有本地目标。
+                    cancelled.store(true, Ordering::Relaxed);
+                    let _ = producer.await;
+                    return Err(anyhow!("Remote read failed at offset {offset}: {error}"));
+                }
+            };
 
             if !data.is_empty() {
                 pending.insert(offset, data);
             } else if offset >= total_size {
                 // EOF 超出文件范围，忽略
             } else {
-                // 空数据但在范围内 — 可能是 EOF 在最后一个 chunk
+                // 真实 EOF：最终字节数校验会确认是否完整。
                 pending.insert(offset, Vec::new());
             }
 
@@ -459,13 +522,20 @@ impl RusshSftpClient {
             .flush()
             .await
             .map_err(|e| anyhow!("Failed to flush local file: {}", e))?;
-        writer
-            .into_inner()
-            .sync_all()
+        let file = writer.into_inner();
+        file.sync_all()
             .await
             .map_err(|e| anyhow!("Failed to sync local file: {}", e))?;
+        drop(file);
+        if transferred != total_size {
+            return Err(anyhow!(
+                "Incomplete download: transferred {transferred} of {total_size} bytes"
+            ));
+        }
+        let mut target = target;
+        target.commit().await?;
 
-        // 句柄已关闭，此时恢复远程时间戳
+        // 原子替换完成后恢复远程时间戳
         times.apply_to_path(Path::new(local_path));
 
         // 关闭远程文件 handle
@@ -496,7 +566,8 @@ impl RusshSftpClient {
             .map_err(|e| anyhow!("Failed to open remote file {}: {}", remote_path, e))?;
         let file_handle = handle_result.handle;
 
-        let local_file = File::create(local_path)
+        let target = AtomicDownloadTarget::new(local_path);
+        let local_file = File::create(target.temp_path())
             .await
             .map_err(|e| anyhow!("Failed to create local file {}: {}", local_path, e))?;
         let mut writer = BufWriter::with_capacity(BUFFER_SIZE, local_file);
@@ -505,7 +576,8 @@ impl RusshSftpClient {
         let total_chunks = total_size.div_ceil(chunk_size);
 
         let semaphore = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(MAX_INFLIGHT_REQUESTS);
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<(u64, Result<Vec<u8>, String>)>(MAX_INFLIGHT_REQUESTS);
 
         let raw_for_producer = Arc::clone(&raw_session);
         let handle_for_producer = file_handle.clone();
@@ -535,13 +607,14 @@ impl RusshSftpClient {
 
                     match result {
                         Ok(data) => {
-                            let _ = tx.send((offset, data.data)).await;
+                            let _ = tx.send((offset, Ok(data.data))).await;
                         }
                         Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                            let _ = tx.send((offset, Vec::new())).await;
+                            let _ = tx.send((offset, Ok(Vec::new()))).await;
                         }
-                        Err(_e) => {
-                            let _ = tx.send((offset, Vec::new())).await;
+                        Err(error) => {
+                            // 非 EOF 错误必须终止下载，不能伪装成空块后推进 offset。
+                            let _ = tx.send((offset, Err(error.to_string()))).await;
                         }
                     }
                 });
@@ -553,8 +626,17 @@ impl RusshSftpClient {
         let mut next_offset: u64 = 0;
         let mut current_file_transferred: u64 = 0;
 
-        while let Some((offset, data)) = rx.recv().await {
+        while let Some((offset, chunk)) = rx.recv().await {
             ensure_not_cancelled(&cancelled)?;
+
+            let data = match chunk {
+                Ok(data) => data,
+                Err(error) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    let _ = producer.await;
+                    return Err(anyhow!("Remote read failed at offset {offset}: {error}"));
+                }
+            };
 
             if !data.is_empty() {
                 pending.insert(offset, data);
@@ -598,13 +680,20 @@ impl RusshSftpClient {
             .flush()
             .await
             .map_err(|e| anyhow!("Failed to flush local file: {}", e))?;
-        writer
-            .into_inner()
-            .sync_all()
+        let file = writer.into_inner();
+        file.sync_all()
             .await
             .map_err(|e| anyhow!("Failed to sync local file: {}", e))?;
+        drop(file);
+        if current_file_transferred != total_size {
+            return Err(anyhow!(
+                "Incomplete download: transferred {current_file_transferred} of {total_size} bytes"
+            ));
+        }
+        let mut target = target;
+        target.commit().await?;
 
-        // 句柄已关闭，此时恢复远程时间戳
+        // 原子替换完成后恢复远程时间戳
         times.apply_to_path(Path::new(local_path));
 
         let _ = raw_session.close(file_handle).await;
@@ -628,7 +717,8 @@ impl RusshSftpClient {
             .await
             .map_err(|e| anyhow!("Failed to open remote file {}: {}", remote_path, e))?;
 
-        let local_file = File::create(local_path)
+        let target = AtomicDownloadTarget::new(local_path);
+        let local_file = File::create(target.temp_path())
             .await
             .map_err(|e| anyhow!("Failed to create local file {}: {}", local_path, e))?;
         let mut local_file = BufWriter::with_capacity(BUFFER_SIZE, local_file);
@@ -694,13 +784,20 @@ impl RusshSftpClient {
             .flush()
             .await
             .map_err(|e| anyhow!("Failed to flush local file: {}", e))?;
-        local_file
-            .into_inner()
-            .sync_all()
+        let file = local_file.into_inner();
+        file.sync_all()
             .await
             .map_err(|e| anyhow!("Failed to sync local file: {}", e))?;
+        drop(file);
+        if transferred != total_size {
+            return Err(anyhow!(
+                "Incomplete download: transferred {transferred} of {total_size} bytes"
+            ));
+        }
+        let mut target = target;
+        target.commit().await?;
 
-        // 句柄已关闭，此时恢复远程时间戳
+        // 原子替换完成后恢复远程时间戳
         times.apply_to_path(Path::new(local_path));
 
         Ok(())
@@ -1423,8 +1520,13 @@ impl SftpClient for RusshSftpClient {
                 .strip_prefix(base_remote)
                 .unwrap_or(&file_entry.path);
             let relative = relative.trim_start_matches('/');
-            // B5：同上，拦截 `..` 段路径，防越界写入 base_local 之外。
-            if relative.starts_with("..") || relative.contains("/../") {
+            let safe_relative = !Path::new(relative).has_root()
+                && !relative.contains('\0')
+                && Path::new(relative)
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)));
+            // 只接受相对普通路径组件，拒绝父目录、根目录和平台特定分隔符。
+            if !safe_relative {
                 tracing::warn!(
                     "{}",
                     t!(

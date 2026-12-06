@@ -851,6 +851,18 @@ CloudSync:
     en: "Failed to serialize bundle: %{error}"
     zh-CN: "bundle 序列化失败: %{error}"
     zh-HK: "bundle 序列化失敗: %{error}"
+  legacy_plaintext_bundle:
+    en: "Legacy plaintext sync data detected. Enable 'Allow legacy bundle migration' in settings to migrate it securely."
+    zh-CN: "检测到旧版明文同步数据，请在设置中开启“允许迁移旧版同步包”以安全迁移。"
+    zh-HK: "偵測到舊版明文同步資料，請在設定中開啟「允許遷移舊版同步包」以安全遷移。"
+  bundle_replay_rejected:
+    en: "Sync bundle was rejected: its version is older than the last applied one (possible rollback/replay attack)."
+    zh-CN: "同步包被拒绝：其版本号早于最近一次已应用的版本（疑似回滚/重放攻击）。"
+    zh-HK: "同步包被拒絕：其版本號早於最近一次已套用的版本（疑似回滾/重放攻擊）。"
+  bundle_decrypt_failed:
+    en: "Failed to decrypt sync bundle (wrong master key or data does not belong to this account): %{error}"
+    zh-CN: "同步包解密失败（主密钥错误或数据不属于当前账户）: %{error}"
+    zh-HK: "同步包解密失敗（主金鑰錯誤或資料不屬於目前帳戶）: %{error}"
   connection_data_parse_failed:
     en: "Failed to parse connection data: %{error}"
     zh-CN: "连接数据解析失败: %{error}"

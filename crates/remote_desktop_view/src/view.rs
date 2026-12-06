@@ -80,11 +80,16 @@ pub struct RemoteDesktopViewConfig {
     pub options: RemoteDesktopConnectionOptions,
     pub title: String,
     pub tab_index: Option<usize>,
+    /// 是否启用剪贴板自动双向同步（默认 false）。
+    /// 关闭后仍可通过复制/粘贴快捷键手动同步（显式用户操作）。
+    pub auto_clipboard: bool,
 }
 
 pub struct RemoteDesktopView {
     options: RemoteDesktopConnectionOptions,
     title: String,
+    /// 剪贴板自动双向同步开关（默认 false，见 AppSettings::remote_desktop_auto_clipboard）。
+    auto_clipboard: bool,
     input_tx: Option<tokio::sync::mpsc::UnboundedSender<RemoteDesktopInput>>,
     output_rx: Option<std::sync::mpsc::Receiver<RemoteDesktopOutput>>,
     focus_handle: FocusHandle,
@@ -171,6 +176,7 @@ impl RemoteDesktopView {
         Self {
             options: config.options,
             title: config.title,
+            auto_clipboard: config.auto_clipboard,
             input_tx: None,
             output_rx: None,
             focus_handle,
@@ -313,7 +319,14 @@ impl RemoteDesktopView {
                 | RemoteDesktopOutput::CursorHidden
                 | RemoteDesktopOutput::CursorPosition { .. } => {}
                 RemoteDesktopOutput::ClipboardText { text } => {
-                    if self.last_clipboard_text.as_deref() != Some(text.as_str()) {
+                    // 自动同步关闭时不把远程剪贴板写入本机（默认策略）。
+                    // last_clipboard_text 也不追踪：避免下次开启自动同步时
+                    // 误判"未变化"而漏发。
+                    if should_sync_remote_clipboard(
+                        self.auto_clipboard,
+                        &self.last_clipboard_text,
+                        &text,
+                    ) {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                         self.last_clipboard_text = Some(text);
                         self.last_clipboard_sync_at = Some(Instant::now());
@@ -386,6 +399,11 @@ impl RemoteDesktopView {
     }
 
     fn sync_local_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 自动同步被用户关闭时不做任何本地→远程推送；
+        // 手动粘贴快捷键（RemotePaste）走 send_local_clipboard_to_remote，不受此限制。
+        if !self.auto_clipboard {
+            return;
+        }
         if !self.focus_handle.is_focused(window) {
             return;
         }
@@ -1070,11 +1088,45 @@ pub fn init(cx: &mut App) {
 
 pub fn refresh_keybindings(_cx: &mut App) {}
 
+/// 远程剪贴板文本是否应写入本机剪贴板。
+/// 纯函数：自动同步关闭时一律不同步；开启时仅在内容变化时同步。
+fn should_sync_remote_clipboard(
+    auto_clipboard: bool,
+    last_text: &Option<String>,
+    text: &str,
+) -> bool {
+    auto_clipboard && last_text.as_deref() != Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Bounds, point, px, size};
     use remote_desktop::helper_protocol::FrameRect;
     use remote_desktop::{RemoteDesktopProtocol, RemoteDesktopProviderVersionError};
+
+    #[test]
+    fn remote_clipboard_sync_respects_auto_clipboard_switch() {
+        // 默认关闭：远程剪贴板不写入本机。
+        assert!(!super::should_sync_remote_clipboard(false, &None, "hello"));
+        // 开启且内容变化：同步。
+        assert!(super::should_sync_remote_clipboard(
+            true,
+            &Some("old".to_string()),
+            "hello"
+        ));
+        // 开启但内容未变化：去重，不同步。
+        assert!(!super::should_sync_remote_clipboard(
+            true,
+            &Some("hello".to_string()),
+            "hello"
+        ));
+        // 关闭时即使内容变化也不同步（不追踪 last_text 的前提成立）。
+        assert!(!super::should_sync_remote_clipboard(
+            false,
+            &Some("hello".to_string()),
+            "world"
+        ));
+    }
 
     fn rect(x: u16, y: u16, w: u16, h: u16) -> FrameRect {
         FrameRect {

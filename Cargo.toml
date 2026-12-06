@@ -108,7 +108,8 @@ tokio-postgres = { version = "0.7.15",features = ["with-serde_json-1", "with-chr
 tokio-postgres-rustls = "0.13.0"
 rustls-native-certs = "0.8.1"
 rustls-pemfile = "2.2.0"
-rusqlite = { version = "0.38", features = ["bundled", "column_decltype"] }
+rusqlite = { version = "0.38", features = ["bundled", "column_decltype", "backup", "functions"] }
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 sqlformat = "0.5.0"
 sqlparser = "0.60.0"
 uuid = { version = "1.23.0", features = ["v4", "serde"] }

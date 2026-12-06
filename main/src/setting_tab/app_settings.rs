@@ -98,6 +98,11 @@ pub struct AppSettings {
     pub terminal_confirm_high_risk_command: bool,
     #[serde(default = "theme_utils::default_true")]
     pub terminal_check_running_processes_on_exit: bool,
+    /// 远程桌面自动剪贴板同步（默认关闭：剪贴板内容可能含敏感数据，
+    /// 双向自动同步会把本机剪贴板暴露给远程机器）。
+    /// 关闭后仍可通过复制/粘贴快捷键手动同步。
+    #[serde(default)]
+    pub remote_desktop_auto_clipboard: bool,
     #[serde(default)]
     pub log_file_path: String,
     #[serde(default = "theme_utils::default_true")]
@@ -108,6 +113,13 @@ pub struct AppSettings {
     pub auto_update: bool,
     #[serde(default)]
     pub sync_server_url: String,
+    /// 严格 HTTPS 模式（6.5）：开启后非回环地址不允许配置明文 HTTP 的 sync_server。
+    #[serde(default)]
+    pub sync_strict_https: bool,
+    /// 旧版明文同步包显式迁移信任开关（6.1）：开启后首次同步会把云端旧明文
+    /// bundle 迁移为 V2 AEAD 信封；默认关闭以避免本地旧数据盲目覆盖云端。
+    #[serde(default)]
+    pub sync_allow_legacy_bundle_migration: bool,
     /// 同步后端类型："sync_server" | "webdav"
     #[serde(default = "theme_utils::default_sync_backend_type")]
     pub sync_backend_type: String,
@@ -209,11 +221,14 @@ impl Default for AppSettings {
             terminal_confirm_multiline_paste: theme_utils::default_true(),
             terminal_confirm_high_risk_command: theme_utils::default_true(),
             terminal_check_running_processes_on_exit: theme_utils::default_true(),
+            remote_desktop_auto_clipboard: false,
             restore_connections_on_startup: theme_utils::default_true(),
             restore_session_content: theme_utils::default_true(),
             log_file_path: String::new(),
             auto_update: true,
             sync_server_url: String::new(),
+            sync_strict_https: false,
+            sync_allow_legacy_bundle_migration: false,
             sync_backend_type: theme_utils::default_sync_backend_type(),
             webdav_config: None,
             gist_config: None,
@@ -283,7 +298,7 @@ impl AppSettings {
 
         match serde_json::to_string_pretty(self) {
             Ok(content) => {
-                if let Err(e) = std::fs::write(&path, content) {
+                if let Err(e) = crate::secure_file::write_private_file(&path, content.as_bytes()) {
                     error!("Failed to write settings file: {}", e);
                 } else {
                     info!("Settings saved to {:?}", path);

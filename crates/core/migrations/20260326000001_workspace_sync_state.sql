@@ -1,1 +1,4 @@
-ALTER TABLE workspaces ADD COLUMN last_synced_at INTEGER;
+-- 20260326000001: workspaces 云同步时间列。
+-- 历史版本用无条件 ALTER TABLE 补列，但 init.sql 已合并该列，全新库会因
+-- duplicate column name 失败；现由迁移运行器按 add_columns 定义逐列补齐，
+-- 本文件不再包含 ALTER 语句（保持版本记录，勿删除）。

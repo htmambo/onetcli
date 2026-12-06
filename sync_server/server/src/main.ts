@@ -6,7 +6,7 @@ async function main() {
   const app = createApp();
 
   if (env.adminEmail && env.adminPassword) {
-    app.database.ensureAdmin(env.adminEmail, hashPassword(env.adminPassword));
+    app.database.ensureAdmin(env.adminEmail, await hashPassword(env.adminPassword));
     app.log.info(`管理员账号已就绪: ${env.adminEmail}`);
   }
 

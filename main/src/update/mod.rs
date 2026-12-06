@@ -287,14 +287,11 @@ async fn fetch_github_dialog_info(
 
     let mut info = github_release_to_dialog_info(&release, current_version)
         .map_err(|err| t!("UpdateGithub.convert_failed", err = err).to_string())?;
-    // GitHub 渠道补充完整性校验：拉取 sha256sums.txt 匹配当前平台安装包哈希；
-    // 拉取失败降级为不校验（与旧行为一致），不阻断更新
-    match fetch_github_sha256(http_client, &release).await {
-        Some(hash) => info.expected_sha256 = Some(hash),
-        None => {
-            tracing::warn!("{}", t!("UpdateGithub.sha256sums_unavailable"));
-        }
-    }
+    // GitHub 渠道必须提供当前平台 SHA256；缺失时禁止安装，避免下载源被替换后无校验落地。
+    let sha256 = fetch_github_sha256(http_client, &release)
+        .await
+        .ok_or_else(|| t!("UpdateGithub.sha256sums_unavailable").to_string())?;
+    info.expected_sha256 = Some(sha256);
     Ok(Some(info))
 }
 
@@ -327,12 +324,15 @@ async fn fetch_custom_dialog_info(
         return Ok(None);
     }
 
+    let sha256 = select_sha256(&response)
+        .ok_or_else(|| t!("UpdateGithub.sha256sums_unavailable").to_string())?;
+
     Ok(Some(UpdateDialogInfo {
         current_version: current_version.to_string(),
         latest_version: response.version.clone(),
         download_url: select_download_url(&response, config.download_url.clone()),
         fallback_download_url: select_fallback_download_url(&response),
-        expected_sha256: select_sha256(&response),
+        expected_sha256: Some(sha256),
         release_page_url: None,
     }))
 }
@@ -442,7 +442,30 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpdateCheckTrigger, should_run_update_check};
+    use super::{UpdateCheckTrigger, fetch_github_dialog_info, should_run_update_check};
+    use std::sync::Arc;
+
+    use crate::update::github_release::expected_archive_name_for;
+    use crate::update::test_support::FakeHttpClient;
+
+    #[tokio::test]
+    async fn github_dialog_requires_sha256() {
+        let archive = expected_archive_name_for(std::env::consts::OS, std::env::consts::ARCH);
+        let release_json = format!(
+            r#"{{"tag_name":"v1.2.3","assets":[{{"name":"{archive}","browser_download_url":"https://example.test/update"}}]}}"#
+        );
+        let client = Arc::new(FakeHttpClient::new(vec![
+            FakeHttpClient::response(200, &release_json),
+            FakeHttpClient::response(404, ""),
+        ]));
+        let error = fetch_github_dialog_info(client, "0.1.0")
+            .await
+            .expect_err("缺少 sha256sums 时必须阻止更新");
+        assert!(
+            error.contains("sha256sums") || error.contains("SHA256"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[test]
     fn manual_check_bypasses_auto_update_switch() {
