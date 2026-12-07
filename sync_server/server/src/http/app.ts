@@ -103,6 +103,7 @@ async function registerViteWebMiddleware(app: FastifyInstance) {
 export function createApp() {
   const app = Fastify({
     logger: true,
+    trustProxy: env.trustedProxies.length ? env.trustedProxies : false,
   });
 
   const database = new DatabaseClient(env.dbPath, env.migrationsPath);

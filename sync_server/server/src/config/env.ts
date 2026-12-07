@@ -46,6 +46,7 @@ export const env = {
   serverRoot,
   projectRoot,
   isSourceRuntime: runtimeDirName === "src",
+  trustedProxies: getOptionalEnv("SYNC_SERVER_TRUSTED_PROXIES")?.split(",").map(value => value.trim()).filter(Boolean) ?? [],
   host: getEnv("SYNC_SERVER_HOST", "0.0.0.0"),
   port,
   webOrigin: getEnv("SYNC_SERVER_WEB_ORIGIN", `http://localhost:${port}`),

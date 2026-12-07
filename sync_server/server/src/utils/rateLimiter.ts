@@ -3,6 +3,7 @@ export interface RateLimiterOptions {
   max: number;
   /** 窗口时长（毫秒） */
   windowMs: number;
+  maxKeys?: number;
 }
 
 export interface RateLimitDecision {
@@ -17,7 +18,6 @@ interface WindowEntry {
 }
 
 /** 触发惰性清理的 Map 容量阈值，避免每次检查都全表扫描 */
-const SWEEP_THRESHOLD = 1024;
 
 /**
  * 创建进程内固定窗口限流器（按 key 计数，如客户端 IP）。
@@ -26,11 +26,14 @@ const SWEEP_THRESHOLD = 1024;
  */
 export function createRateLimiter(options: RateLimiterOptions) {
   const hits = new Map<string, WindowEntry>();
+  const maxKeys = options.maxKeys ?? 10_000;
+  let nextSweep = 0;
 
   function sweepExpired(now: number) {
-    if (hits.size < SWEEP_THRESHOLD) {
+    if (now < nextSweep) {
       return;
     }
+    nextSweep = now + Math.min(options.windowMs, 1000);
     for (const [key, entry] of hits) {
       if (entry.resetAt <= now) {
         hits.delete(key);
@@ -45,6 +48,9 @@ export function createRateLimiter(options: RateLimiterOptions) {
 
       const entry = hits.get(key);
       if (!entry || entry.resetAt <= now) {
+        if (!entry && hits.size >= maxKeys) {
+          return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(options.windowMs / 1000)) };
+        }
         hits.set(key, { count: 1, resetAt: now + options.windowMs });
         return { allowed: true, retryAfterSeconds: 0 };
       }

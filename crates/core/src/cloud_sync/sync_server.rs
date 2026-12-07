@@ -38,6 +38,14 @@ struct ApiEnvelope<T> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncPage {
+    data: Vec<SyncServerSyncItemPayload>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiErrorEnvelope {
     error: ApiErrorBody,
 }
@@ -912,32 +920,46 @@ impl CloudApiClient for SyncServerClient {
         data_type: Option<&str>,
         since: Option<i64>,
     ) -> Result<Vec<CloudSyncData>, CloudApiError> {
-        let mut url = self.api_url("/api/v1/sync/items");
-        let mut params = Vec::new();
-        if let Some(data_type) = data_type {
-            params.push(format!("dataType={}", data_type));
+        let base = self.api_url("/api/v1/sync/items");
+        let mut params = vec!["limit=100".to_string()];
+        if let Some(kind) = data_type {
+            params.push(format!("dataType={}", urlencoding::encode(kind)));
         }
         if let Some(since) = since {
-            params.push(format!("since={}", since));
+            params.push(format!("since={since}"));
         }
-        if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
+        let base = format!("{base}?{}", params.join("&"));
+        let mut url = base.clone();
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut restarts = 0;
+        loop {
+            let (status, result) = self.get_json_with_retry::<SyncPage>(&url).await?;
+            if status == StatusCode::CONFLICT && restarts < 2 {
+                restarts += 1;
+                items.clear();
+                seen.clear();
+                url = base.clone();
+                continue;
+            }
+            if !status.is_success() {
+                return Err(CloudApiError::ServerError(Self::extract_error_message(
+                    result.err(),
+                    &t!("CloudSync.list_sync_data_failed"),
+                )));
+            }
+            let page = result.map_err(CloudApiError::ParseError)?;
+            items.extend(page.data.into_iter().map(Self::map_sync_item));
+            let Some(cursor) = page.next_cursor else {
+                return Ok(items);
+            };
+            if seen.len() >= 1000 || !seen.insert(cursor.clone()) {
+                return Err(CloudApiError::ParseError(
+                    "sync cursor did not advance".into(),
+                ));
+            }
+            url = format!("{base}&cursor={}", urlencoding::encode(&cursor));
         }
-
-        let (status, result) = self
-            .get_json_with_retry::<ApiEnvelope<Vec<SyncServerSyncItemPayload>>>(&url)
-            .await?;
-
-        if status.is_success() {
-            let items = result.map_err(CloudApiError::ParseError)?.data;
-            return Ok(items.into_iter().map(Self::map_sync_item).collect());
-        }
-
-        Err(CloudApiError::ServerError(Self::extract_error_message(
-            result.err(),
-            &t!("CloudSync.list_sync_data_failed"),
-        )))
     }
 
     async fn create_sync_data(&self, data: &CloudSyncData) -> Result<CloudSyncData, CloudApiError> {
@@ -1142,3 +1164,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "sync_server_tests.rs"]
+mod paging_tests;

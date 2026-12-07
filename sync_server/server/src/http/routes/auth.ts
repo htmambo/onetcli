@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { requireAuth } from "../plugins/auth.js";
 import { sendError } from "../../utils/http.js";
+import { sha256 } from "../../utils/crypto.js";
 import { createRateLimiter } from "../../utils/rateLimiter.js";
 
 const registerSchema = z.object({
@@ -24,18 +25,23 @@ const refreshSchema = z.object({
   refreshToken: z.string().min(1),
 });
 
-// 登录/注册是最常被暴力尝试的未鉴权端点，按客户端 IP 固定窗口限流
-const authRateLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
-
-async function authRateLimitPreHandler(request: FastifyRequest, reply: FastifyReply) {
-  const decision = authRateLimiter.check(request.ip);
-  if (!decision.allowed) {
-    reply.header("retry-after", decision.retryAfterSeconds);
-    return sendError(reply, 429, "请求过于频繁，请稍后再试");
-  }
-}
-
 export async function registerAuthRoutes(app: FastifyInstance) {
+  // 登录/注册是最常被暴力尝试的未鉴权端点，按客户端 IP 固定窗口限流
+  const authRateLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
+  const accountRateLimiter = createRateLimiter({ max: 20, windowMs: 60_000 });
+
+  async function authRateLimitPreHandler(request: FastifyRequest, reply: FastifyReply) {
+    let decision = authRateLimiter.check(request.ip);
+    const body = request.body as { email?: unknown } | undefined;
+    if (decision.allowed && typeof body?.email === "string") {
+      decision = accountRateLimiter.check(sha256(body.email.trim().toLowerCase()));
+    }
+    if (!decision.allowed) {
+      reply.header("retry-after", decision.retryAfterSeconds);
+      return sendError(reply, 429, "请求过于频繁，请稍后再试");
+    }
+  }
+
   app.post("/api/v1/auth/register", { preHandler: authRateLimitPreHandler }, async (request, reply) => {
     const parsed = registerSchema.safeParse(request.body);
     if (!parsed.success) {

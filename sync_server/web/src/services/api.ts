@@ -24,7 +24,7 @@ type SyncItemListOptions = {
   includeDeleted?: boolean;
 };
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function requestEnvelope<T>(path: string, options: RequestOptions = {}): Promise<{data:T; nextCursor?:string|null}> {
   const headers = new Headers(options.headers ?? {});
 
   if (!headers.has("Content-Type") && options.body) {
@@ -41,14 +41,18 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   });
 
   const payload = (await response.json().catch(() => null)) as
-    | { data?: T; error?: { message?: string } }
+    | { data?: T; nextCursor?:string|null; error?: { message?: string } }
     | null;
 
   if (!response.ok) {
     throw new ApiError(payload?.error?.message ?? "请求失败", response.status);
   }
 
-  return payload?.data as T;
+  return {data:payload?.data as T, nextCursor:payload?.nextCursor};
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return (await requestEnvelope<T>(path, options)).data;
 }
 
 export const api = {
@@ -121,17 +125,27 @@ export const api = {
     });
   },
 
-  listSyncItems(token: string, options: SyncItemListOptions = {}) {
-    const searchParams = new URLSearchParams();
-    if (options.includeDeleted === false) {
-      searchParams.set("includeDeleted", "false");
+  async listSyncItems(token: string, options: SyncItemListOptions = {}): Promise<SyncItem[]> {
+    const params = new URLSearchParams({limit:"100"});
+    if(options.includeDeleted === false) params.set("includeDeleted","false");
+    const items: SyncItem[] = [];
+    const seen = new Set<string>();
+    let restarts = 0;
+    for (;;) {
+      let page: {data: SyncItem[]; nextCursor?: string|null};
+      try {
+        page = await requestEnvelope<SyncItem[]>(`/api/v1/sync/items?${params}`, {token});
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409 && restarts < 2) {
+          restarts += 1; items.length = 0; seen.clear(); params.delete('cursor'); continue;
+        }
+        throw error;
+      }
+      items.push(...page.data);
+      if (!page.nextCursor) return items;
+      if (seen.has(page.nextCursor) || seen.size >= 1000) throw new ApiError("同步分页未前进", 502);
+      seen.add(page.nextCursor); params.set("cursor",page.nextCursor);
     }
-
-    const query = searchParams.toString();
-
-    return request<SyncItem[]>(`/api/v1/sync/items${query ? `?${query}` : ""}`, {
-      token,
-    });
   },
 
   getSyncItem(token: string, id: string) {

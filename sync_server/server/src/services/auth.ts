@@ -16,6 +16,7 @@ export interface AuthSessionPayload {
 }
 
 export class AuthService {
+  private nextSessionCleanup = 0;
   constructor(private readonly database: DatabaseClient, private readonly sessionTtlHours: number) {}
 
   async register(email: string, password: string): Promise<AuthSessionPayload> {
@@ -85,7 +86,10 @@ export class AuthService {
   }
 
   authenticateBearerToken(token: string): { tokenHash: string; user: PublicUser } | null {
-    this.database.deleteExpiredSessions();
+    if (Date.now() >= this.nextSessionCleanup) {
+      this.database.deleteExpiredSessions();
+      this.nextSessionCleanup = Date.now() + 60_000;
+    }
     const tokenHash = sha256(token);
     const sessionWithUser = this.database.findSessionWithUserByTokenHash(tokenHash);
     if (!sessionWithUser) {

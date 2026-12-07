@@ -1,12 +1,14 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { requireAuth } from "../plugins/auth.js";
 import type { SyncDataRecord } from "../../types/models.js";
 import { sendError } from "../../utils/http.js";
+import { SyncLimitError, SyncPageChangedError, decodeSyncCursor, syncItemBytes, SYNC_PAGE_BYTES } from "../../db/sync_limits.js";
+import { createRateLimiter } from "../../utils/rateLimiter.js";
 import { parseSince } from "../../utils/time.js";
 
 const configSchema = z.object({
-  keyVerification: z.string().min(1),
+  keyVerification: z.string().min(1).max(4096),
   keyVersion: z.number().int().min(1),
 });
 
@@ -16,14 +18,14 @@ const createSyncItemSchema = z.object({
   name: z.string().trim().max(255).default(""),
   encryptedData: z.string().min(1),
   keyVersion: z.number().int().min(1),
-  checksum: z.string().default(""),
+  checksum: z.string().max(256).default(""),
 });
 
 const updateSyncItemSchema = z.object({
   name: z.string().trim().max(255).default(""),
   encryptedData: z.string().min(1),
   keyVersion: z.number().int().min(1),
-  checksum: z.string().default(""),
+  checksum: z.string().max(256).default(""),
   version: z.number().int().min(1),
   deletedAt: z.string().datetime().nullable().optional(),
 });
@@ -44,8 +46,29 @@ function toSyncItemResponse(item: SyncDataRecord) {
   };
 }
 
+function handleSyncError(error: FastifyError, _request: FastifyRequest, reply: FastifyReply) {
+  if (error instanceof SyncPageChangedError) return sendError(reply, 409, "分页期间数据已变化，请重新同步");
+  if (error instanceof SyncLimitError) return sendError(reply, 413, "同步数据超过限制，请缩减数据或联系管理员");
+  if (error.code === "FST_ERR_CTP_BODY_TOO_LARGE") return sendError(reply, 413, "请求内容过大");
+  if (error.code === "FST_ERR_CTP_INVALID_JSON_BODY" || error.code === "FST_ERR_CTP_EMPTY_JSON_BODY") {
+    return sendError(reply, 400, "请求内容必须为有效 JSON");
+  }
+  return sendError(reply, 500, "同步服务暂时不可用");
+}
+
 export async function registerSyncRoutes(app: FastifyInstance) {
-  app.get("/api/v1/sync/config", { preHandler: requireAuth }, async (request) => {
+  const limiter = createRateLimiter({ max: 600, windowMs: 60_000 });
+  const syncAuth: typeof requireAuth = async (request, reply) => {
+    await requireAuth(request, reply);
+    if (reply.sent || !request.authUser) return;
+    const decision = limiter.check(request.authUser.id);
+    if (!decision.allowed) {
+      reply.header("retry-after", decision.retryAfterSeconds);
+      return sendError(reply, 429, "同步请求过于频繁");
+    }
+  };
+  const options = { preHandler: syncAuth, errorHandler: handleSyncError };
+  app.get("/api/v1/sync/config", options, async (request) => {
     const config = app.database.getUserConfig(request.authUser!.id);
     return {
       data: config
@@ -58,7 +81,7 @@ export async function registerSyncRoutes(app: FastifyInstance) {
     };
   });
 
-  app.put("/api/v1/sync/config", { preHandler: requireAuth }, async (request, reply) => {
+  app.put("/api/v1/sync/config", options, async (request, reply) => {
     const parsed = configSchema.safeParse(request.body);
     if (!parsed.success) {
       return sendError(reply, 400, parsed.error.issues[0]?.message ?? "请求参数错误");
@@ -79,21 +102,32 @@ export async function registerSyncRoutes(app: FastifyInstance) {
     };
   });
 
-  app.get("/api/v1/sync/items", { preHandler: requireAuth }, async (request) => {
+  app.get("/api/v1/sync/items", options, async (request, reply) => {
     const query = request.query as Record<string, string | undefined>;
-    const items = app.database.listSyncItems({
-      ownerId: request.authUser!.id,
-      dataType: query.dataType,
-      since: parseSince(query.since),
-      includeDeleted: query.includeDeleted !== "false",
-    });
-
-    return {
-      data: items.map(toSyncItemResponse),
-    };
+    const paged = query.limit !== undefined || query.cursor !== undefined;
+    const limit = Number(query.limit ?? (paged ? 100 : 500));
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return sendError(reply, 400, "limit 必须为 1–500");
+    let since: string | undefined;
+    try {
+      if (query.cursor) decodeSyncCursor(query.cursor);
+      since = parseSince(query.since);
+      if (query.since && since === undefined) return sendError(reply, 400, "无效的同步时间");
+    } catch {
+      return sendError(reply, 400, "无效的同步查询");
+    }
+    const {items, revision} = app.database.listSyncPage({ ownerId: request.authUser!.id,
+      dataType: query.dataType, since,
+      includeDeleted: query.includeDeleted !== "false", limit, cursor: query.cursor });
+    const bytes = items.reduce((sum, item) => sum + syncItemBytes(item), 0);
+    const hasMore = items.length > limit || (bytes > SYNC_PAGE_BYTES && items.length > 1);
+    if (!paged && hasMore) return sendError(reply, 413, "请升级客户端以分页获取同步数据");
+    const page = hasMore ? items.slice(0, -1) : items;
+    const last = page.at(-1);
+    const nextCursor = hasMore && last ? Buffer.from(JSON.stringify([last.updated_at, last.id, revision])).toString("base64url") : null;
+    return { data: page.map(toSyncItemResponse), ...(paged ? { nextCursor } : {}) };
   });
 
-  app.get("/api/v1/sync/items/:id", { preHandler: requireAuth }, async (request, reply) => {
+  app.get("/api/v1/sync/items/:id", options, async (request, reply) => {
     const params = request.params as { id: string };
     const item = app.database.getSyncItem(request.authUser!.id, params.id);
 
@@ -106,32 +140,28 @@ export async function registerSyncRoutes(app: FastifyInstance) {
     };
   });
 
-  app.post("/api/v1/sync/items", { preHandler: requireAuth }, async (request, reply) => {
+  app.post("/api/v1/sync/items", options, async (request, reply) => {
     const parsed = createSyncItemSchema.safeParse(request.body);
     if (!parsed.success) {
       return sendError(reply, 400, parsed.error.issues[0]?.message ?? "请求参数错误");
     }
 
-    try {
-      const item = app.database.createSyncItem({
-        id: parsed.data.id,
-        ownerId: request.authUser!.id,
-        dataType: parsed.data.dataType,
-        name: parsed.data.name,
-        encryptedData: parsed.data.encryptedData,
-        keyVersion: parsed.data.keyVersion,
-        checksum: parsed.data.checksum,
-      });
+    const item = app.database.createSyncItem({
+      id: parsed.data.id,
+      ownerId: request.authUser!.id,
+      dataType: parsed.data.dataType,
+      name: parsed.data.name,
+      encryptedData: parsed.data.encryptedData,
+      keyVersion: parsed.data.keyVersion,
+      checksum: parsed.data.checksum,
+    });
 
-      return reply.status(201).send({
-        data: toSyncItemResponse(item),
-      });
-    } catch (error) {
-      return sendError(reply, 400, error instanceof Error ? error.message : "创建同步项失败");
-    }
+    return reply.status(201).send({
+      data: toSyncItemResponse(item),
+    });
   });
 
-  app.put("/api/v1/sync/items/:id", { preHandler: requireAuth }, async (request, reply) => {
+  app.put("/api/v1/sync/items/:id", options, async (request, reply) => {
     const parsed = updateSyncItemSchema.safeParse(request.body);
     if (!parsed.success) {
       return sendError(reply, 400, parsed.error.issues[0]?.message ?? "请求参数错误");
@@ -158,7 +188,7 @@ export async function registerSyncRoutes(app: FastifyInstance) {
     };
   });
 
-  app.delete("/api/v1/sync/items/:id", { preHandler: requireAuth }, async (request, reply) => {
+  app.delete("/api/v1/sync/items/:id", options, async (request, reply) => {
     const params = request.params as { id: string };
     const query = request.query as { version?: string };
     const version =
@@ -182,7 +212,7 @@ export async function registerSyncRoutes(app: FastifyInstance) {
     };
   });
 
-  app.delete("/api/v1/sync/items", { preHandler: requireAuth }, async (request) => {
+  app.delete("/api/v1/sync/items", options, async (request) => {
     app.database.clearSyncData(request.authUser!.id);
     app.database.clearUserConfig(request.authUser!.id);
 

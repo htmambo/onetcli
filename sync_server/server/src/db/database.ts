@@ -1,3 +1,4 @@
+import { enforceSyncQuota, decodeSyncCursor, SyncPageChangedError, SyncLimitError, syncItemBytes, SYNC_PAGE_BYTES } from "./sync_limits.js";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -35,6 +36,8 @@ export interface ListSyncItemsInput {
   dataType?: string;
   since?: string;
   includeDeleted?: boolean;
+  limit?: number;
+  cursor?: string;
 }
 
 function toPublicUser(user: UserRecord): PublicUser {
@@ -209,7 +212,7 @@ export class DatabaseClient {
   }
 
   touchSession(tokenHash: string) {
-    this.db.prepare("UPDATE auth_sessions SET last_used_at = ? WHERE token_hash = ?").run(nowIso(), tokenHash);
+    this.db.prepare("UPDATE auth_sessions SET last_used_at = ? WHERE token_hash = ? AND last_used_at <= ?").run(nowIso(), tokenHash, new Date(Date.now() - 60_000).toISOString());
   }
 
   deleteSession(tokenHash: string) {
@@ -258,7 +261,17 @@ export class DatabaseClient {
     this.db.prepare("DELETE FROM user_configs WHERE user_id = ?").run(userId);
   }
 
-  listSyncItems(input: ListSyncItemsInput): SyncDataRecord[] {
+  listSyncPage(input: ListSyncItemsInput) {
+    return this.db.transaction(() => {
+      const revision = (this.db.prepare("SELECT revision FROM sync_revisions WHERE owner_id = ?").get(input.ownerId) as {revision: number} | undefined)?.revision ?? 0;
+      if (input.cursor && decodeSyncCursor(input.cursor)[2] !== revision) {
+        throw new SyncPageChangedError("分页期间数据已变化，请重试同步");
+      }
+      return {items: this.listSyncItems(input), revision};
+    })();
+  }
+
+  private listSyncItems(input: ListSyncItemsInput): SyncDataRecord[] {
     const conditions = ["owner_id = ?"];
     const values: Array<string | number> = [input.ownerId];
 
@@ -276,17 +289,41 @@ export class DatabaseClient {
       conditions.push("deleted_at IS NULL");
     }
 
+    if (input.cursor) {
+      const [time, id] = decodeSyncCursor(input.cursor);
+      conditions.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+      values.push(time, time, id);
+    }
     const sql = `
       SELECT *
       FROM sync_data
       WHERE ${conditions.join(" AND ")}
-      ORDER BY updated_at DESC
+      ORDER BY updated_at DESC, id DESC LIMIT ?
     `;
 
-    return this.db.prepare(sql).all(...values) as SyncDataRecord[];
+    // Iterate instead of materializing up to 500 large ciphertexts at once.
+    const items: SyncDataRecord[] = [];
+    let bytes = 0;
+    for (const row of this.db.prepare(sql).iterate(...values, (input.limit ?? 500) + 1)) {
+      const item = row as SyncDataRecord;
+      items.push(item);
+      const size = syncItemBytes(item);
+      if (size > SYNC_PAGE_BYTES) throw new SyncLimitError("历史同步项超过响应上限，请缩减该项");
+      bytes += size;
+      // Last item is a lookahead; the route only returns preceding items.
+      if (bytes > SYNC_PAGE_BYTES && items.length > 1) break;
+    }
+    return items;
   }
 
   createSyncItem(input: CreateSyncItemInput): SyncDataRecord {
+    return this.db.transaction(() => {
+      enforceSyncQuota(this.db, input.ownerId, input.encryptedData);
+      return this.insertSyncItem(input);
+    }).immediate();
+  }
+
+  private insertSyncItem(input: CreateSyncItemInput): SyncDataRecord {
     const now = nowIso();
     const id = input.id ?? createId();
 
@@ -310,6 +347,15 @@ export class DatabaseClient {
   }
 
   updateSyncItem(input: UpdateSyncItemInput): SyncDataRecord | null {
+    return this.db.transaction(() => {
+      const old = this.getSyncItem(input.ownerId, input.id);
+      if (!old || old.version !== input.version) return null;
+      enforceSyncQuota(this.db, input.ownerId, input.encryptedData, old.encrypted_data);
+      return this.replaceSyncItem(input);
+    }).immediate();
+  }
+
+  private replaceSyncItem(input: UpdateSyncItemInput): SyncDataRecord | null {
     const now = nowIso();
     const result = this.db
       .prepare(
