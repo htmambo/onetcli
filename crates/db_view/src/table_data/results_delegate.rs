@@ -1,3 +1,6 @@
+#[path = "shared_rows.rs"]
+mod shared_rows;
+use shared_rows::SharedRows;
 use std::collections::{HashMap, HashSet};
 
 use super::copy_format::{CopyFormat, CopyFormatter, TableMetadata};
@@ -142,9 +145,9 @@ pub struct EditorTableDelegate {
     pub columns: Vec<Column>,
     /// Column metadata with type information
     pub column_meta: Vec<ColumnInfo>,
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: SharedRows,
     /// Original data snapshot for change detection
-    original_rows: Vec<Vec<Option<String>>>,
+    original_rows: SharedRows,
     /// Row IDs from database (parallel to rows)
     rowids: Vec<String>,
     /// Original row IDs (parallel to original_rows)
@@ -338,6 +341,7 @@ impl EditorTableDelegate {
         _window: &mut Window,
         cx: &mut Context<EditTableState<Self>>,
     ) -> Self {
+        let rows = SharedRows::from(rows);
         let row_count = rows.len();
         let row_index_map: HashMap<usize, usize> = (0..row_count).map(|i| (i, i)).collect();
         Self {
@@ -894,7 +898,8 @@ impl EditorTableDelegate {
         self.visible_column_indices.clear();
 
         let row_count = rows.len();
-        // 只保留一份快照克隆：原表用于回滚，当前表直接接管传入的数据。
+        // 原表与当前表共享行快照；首次编辑时只复制受影响的行。
+        let rows = SharedRows::from(rows);
         self.original_rows = rows.clone();
         self.rows = rows;
         self.rowids = rowids.clone();
@@ -909,7 +914,10 @@ impl EditorTableDelegate {
     }
 
     pub fn apply_order_by_clause(&mut self, order_by_clause: &str) {
-        tracing::info!("[SORT] apply_order_by_clause: clause='{}'", order_by_clause);
+        tracing::info!(
+            has_sort = !order_by_clause.is_empty(),
+            "Applying table sort"
+        );
 
         for column in &mut self.columns {
             if column.sort.is_some() {
@@ -923,29 +931,15 @@ impl EditorTableDelegate {
         };
 
         let target = normalize_sort_identifier(&column_name);
-        tracing::info!(
-            "[SORT] apply_order_by_clause: looking for column target='{}', sort={:?}",
-            target,
-            sort
-        );
+        tracing::info!(?sort, "Looking for sort column");
         if let Some(column) = self.columns.iter_mut().find(|column| {
             normalize_sort_identifier(column.key.as_ref()) == target
                 || normalize_sort_identifier(column.name.as_ref()) == target
         }) {
-            tracing::info!(
-                "[SORT] apply_order_by_clause: MATCHED column '{}'",
-                column.name
-            );
+            tracing::info!("Sort column matched");
             column.sort = Some(sort);
         } else {
-            tracing::info!(
-                "[SORT] apply_order_by_clause: NO MATCH for target='{}', columns={:?}",
-                target,
-                self.columns
-                    .iter()
-                    .map(|c| format!("key='{}' name='{}'", c.key, c.name))
-                    .collect::<Vec<_>>()
-            );
+            tracing::info!(column_count = self.columns.len(), "Sort column not found");
         }
     }
 
@@ -1083,10 +1077,7 @@ impl EditorTableDelegate {
             .filter_map(|(row_ix, _)| (!self.is_deleted_row(row_ix)).then_some(row_ix))
             .collect();
 
-        let rows: Vec<Vec<Option<String>>> = keep_indices
-            .iter()
-            .filter_map(|&row_ix| self.rows.get(row_ix).cloned())
-            .collect();
+        let rows = self.rows.select(&keep_indices);
         let rowids = if self.rowids.is_empty() {
             Vec::new()
         } else {
@@ -1119,6 +1110,7 @@ impl EditorTableDelegate {
     pub fn revert_all_changes(&mut self) {
         // Restore rows to original state
         self.rows = self.original_rows.clone();
+        self.rowids = self.original_rowids.clone();
 
         // Restore row_index_map for restored rows
         let row_count = self.rows.len();
@@ -1428,10 +1420,9 @@ impl EditTableDelegate for EditorTableDelegate {
         };
 
         tracing::info!(
-            "[SORT] delegate.perform_sort: col_ix={}, real_ix={}, column_name={}, sort={:?}",
+            "[SORT] delegate.perform_sort: col_ix={}, real_ix={}, sort={:?}",
             col_ix,
             real_ix,
-            column_name,
             sort
         );
 
@@ -1439,10 +1430,13 @@ impl EditTableDelegate for EditorTableDelegate {
         // 如果这里同步触发 `DataGrid::apply_column_sort`，后者会再次更新同一个表格实体，
         // 从而命中 GPUI 的重入更新保护并 panic。
         window.defer(cx, move |window, cx| {
-            if let Err(error) = data_grid.update(cx, |grid, cx| {
-                grid.apply_column_sort(&column_name, sort, window, cx);
-            }) {
-                tracing::error!("Failed to apply column sort: {}", error);
+            if data_grid
+                .update(cx, |grid, cx| {
+                    grid.apply_column_sort(&column_name, sort, window, cx);
+                })
+                .is_err()
+            {
+                tracing::error!("Failed to apply column sort");
             }
         });
     }
@@ -2031,7 +2025,7 @@ impl EditTableDelegate for EditorTableDelegate {
                     if let Ok(date) = chrono::NaiveDate::parse_from_str(&edit_value, "%Y-%m-%d") {
                         state.set_date(date, window, cx);
                     } else if !edit_value.is_empty() {
-                        tracing::warn!("Failed to parse date value: '{}'", edit_value);
+                        tracing::warn!("Failed to parse date cell");
                         state.set_date(chrono::Local::now().date_naive(), window, cx);
                     }
                     state.set_open(true, cx);
@@ -2151,7 +2145,7 @@ impl EditTableDelegate for EditorTableDelegate {
                     if let Some(dt) = datetime {
                         state.set_datetime(Some(dt), window, cx);
                     } else if !edit_value_trimmed.is_empty() {
-                        tracing::warn!("Failed to parse datetime value: '{}'", edit_value_trimmed);
+                        tracing::warn!("Failed to parse datetime cell");
                         state.set_datetime(Some(chrono::Local::now().naive_local()), window, cx);
                     }
                     state.set_open(true, window, cx);
@@ -2276,7 +2270,7 @@ impl EditTableDelegate for EditorTableDelegate {
                     if let Some(t) = time {
                         state.set_time(Some(t), window, cx);
                     } else if !edit_value_trimmed.is_empty() {
-                        tracing::warn!("Failed to parse time value: '{}'", edit_value_trimmed);
+                        tracing::warn!("Failed to parse time cell");
                         state.set_time(Some(chrono::Local::now().time()), window, cx);
                     }
                     state.set_open(true, window, cx);
@@ -2847,6 +2841,8 @@ impl EditorTableDelegate {
 }
 
 #[cfg(test)]
+// Test setup and assertions must fail fast when their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use super::{normalize_row_search_query, row_matches_search_query};
@@ -2876,6 +2872,7 @@ mod tests {
             Vec::new()
         };
 
+        let rows = SharedRows::from(rows);
         EditorTableDelegate {
             columns,
             column_meta: Vec::new(),
@@ -2905,6 +2902,30 @@ mod tests {
             visible_column_indices: Vec::new(),
             preview_font_family: SharedString::default(),
         }
+    }
+
+    #[test]
+    fn read_only_snapshot_shares_cells_and_edit_copies_only_changed_row() {
+        let mut delegate = test_delegate(vec![vec![Some("old")], vec![Some("untouched")]], true);
+        delegate.set_editable(false);
+        let original_ptr = delegate.original_rows[0][0].as_ref().unwrap().as_ptr();
+        let untouched_ptr = delegate.original_rows[1][0].as_ref().unwrap().as_ptr();
+        assert_eq!(delegate.rows[0][0].as_ref().unwrap().as_ptr(), original_ptr);
+        delegate.set_editable(true);
+        assert!(delegate.record_cell_change(0, 0, "new".to_string()));
+        assert_eq!(delegate.original_rows[0][0], opt("old"));
+        assert_eq!(
+            delegate.rows[1][0].as_ref().unwrap().as_ptr(),
+            untouched_ptr
+        );
+        assert_eq!(
+            delegate.get_original_rows_data(&[0]),
+            vec![vec![opt("old")]]
+        );
+        delegate.revert_all_changes();
+        assert_eq!(delegate.rows[0][0], opt("old"));
+        assert_eq!(delegate.rows[0][0].as_ref().unwrap().as_ptr(), original_ptr);
+        assert!(!delegate.has_changes());
     }
 
     #[test]

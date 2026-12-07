@@ -1,8 +1,6 @@
 use crate::setting_tab::AppSettings;
 use one_core::storage::get_config_dir;
 use rust_i18n::t;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -18,6 +16,7 @@ pub fn init_tracing(settings: &AppSettings) {
                 let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
                 Box::leak(Box::new(guard));
                 tracing_subscriber::registry()
+                    .with(privacy::filter())
                     .with(tracing_subscriber::fmt::layer())
                     .with(tracing_subscriber::fmt::layer().with_writer(non_blocking))
                     .with(env_filter)
@@ -25,6 +24,7 @@ pub fn init_tracing(settings: &AppSettings) {
             }
             Err(err) => {
                 tracing_subscriber::registry()
+                    .with(privacy::filter())
                     .with(tracing_subscriber::fmt::layer())
                     .with(env_filter)
                     .init();
@@ -33,6 +33,7 @@ pub fn init_tracing(settings: &AppSettings) {
         },
         Err(err) => {
             tracing_subscriber::registry()
+                .with(privacy::filter())
                 .with(tracing_subscriber::fmt::layer())
                 .with(env_filter)
                 .init();
@@ -54,22 +55,20 @@ pub fn default_log_file_path() -> anyhow::Result<PathBuf> {
     Ok(get_config_dir()?.join("logs").join("omnihub.log"))
 }
 
-pub fn log_file_appender(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+#[path = "logging/rotating_log.rs"]
+mod rotating_log;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    options.open(path)
+#[path = "logging/privacy.rs"]
+mod privacy;
+
+// At most 32 MiB total: the current file and three retained files of 8 MiB.
+pub fn log_file_appender(path: &Path) -> std::io::Result<rotating_log::RotatingLog> {
+    rotating_log::RotatingLog::with_limits(path, 8 * 1024 * 1024, 3)
 }
 
 #[cfg(test)]
+// Test setup and assertions must fail fast if their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{configured_log_file_path, default_log_file_path, log_file_appender};
     use std::io::Write;
@@ -131,5 +130,19 @@ mod tests {
         assert_eq!(mode, 0o600);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn log_file_appender_tightens_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.log");
+        std::fs::write(&path, "old log").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _file = log_file_appender(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

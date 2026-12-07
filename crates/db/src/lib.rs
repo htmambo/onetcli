@@ -22,6 +22,7 @@ pub mod types;
 // Database implementations
 pub mod mysql;
 pub mod postgresql;
+pub(crate) mod query_log;
 pub mod sql_editor;
 pub mod sqlite;
 

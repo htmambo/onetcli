@@ -2391,8 +2391,8 @@ impl GlobalDbState {
                 .close_session(&session_id)
                 .await;
 
-            if let Err(e) = exec_result {
-                error!("Streaming execution error: {}", e);
+            if exec_result.is_err() {
+                error!(operation = "execute_streaming", "Database execution failed");
             }
         })
         .detach();

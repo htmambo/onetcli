@@ -1360,21 +1360,13 @@ impl VisualFilterBuilder {
         direction: ColumnSort,
         _cx: &mut Context<Self>,
     ) {
-        tracing::info!(
-            "[SORT] add_sort_column: column={}, dir={:?}",
-            column,
-            direction
-        );
+        tracing::info!(?direction, "Adding sort column");
 
         self.filter_state.apply_header_sort(column, direction);
 
         tracing::info!(
-            "[SORT] add_sort_column: sorts now = {:?}",
-            self.filter_state
-                .sorts
-                .iter()
-                .map(|s| format!("{} {}", s.column, s.direction.label()))
-                .collect::<Vec<_>>()
+            sort_count = self.filter_state.sorts.len(),
+            "Updated table sort"
         );
     }
 

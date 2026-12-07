@@ -361,8 +361,8 @@ impl SqlResultTabContainer {
                 Some(exec_opts),
             ) {
                 Ok(receiver) => receiver,
-                Err(e) => {
-                    error!("Error starting streaming execution: {:?}", e);
+                Err(_error) => {
+                    error!("Error starting streaming execution");
                     cx.update(|cx| {
                         // 停止计时器
                         clone_self.timer_stop_flag.store(true, Ordering::SeqCst);
@@ -1277,6 +1277,7 @@ mod tests {
             column_meta: Vec::<QueryColumnMeta>::new(),
             rows: vec![vec![Some("1".to_string())]; rows],
             elapsed_ms: 12,
+            truncated: false,
         })
     }
 

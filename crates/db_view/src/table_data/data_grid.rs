@@ -643,11 +643,7 @@ impl DataGrid {
             return;
         }
 
-        tracing::info!(
-            "[SORT] apply_column_sort: column={}, sort={:?}",
-            column_name,
-            sort
-        );
+        tracing::info!(?sort, "Applying column sort");
 
         self.request_reload_action(
             ReloadAction::ApplySort {
@@ -761,20 +757,11 @@ impl DataGrid {
         );
 
         tracing::info!(
-            "load_data_with_clauses: connection_id={}, database={}, table={}, WHERE={}, ORDER BY={}",
-            connection_id,
-            database_name,
-            table_name,
-            if where_clause.is_empty() {
-                "(none)"
-            } else {
-                &where_clause
-            },
-            if order_by_clause.is_empty() {
-                "(none)"
-            } else {
-                &order_by_clause
-            }
+            has_filter = !where_clause.is_empty(),
+            has_sort = !order_by_clause.is_empty(),
+            page,
+            page_size,
+            "Loading table data"
         );
 
         self.table.update(cx, |state, cx| {
@@ -801,7 +788,7 @@ impl DataGrid {
 
             match (result, columns_info) {
                 (Err(err), _) => {
-                    tracing::error!("load_data_with_clauses failed: {}", err);
+                    tracing::error!("Loading table data failed");
                     cx.update(|cx| {
                         table_data_info.update(cx, |info, cx| {
                             info.error_message =
@@ -1038,8 +1025,8 @@ impl DataGrid {
                             });
                         });
                     }
-                    Err(error) => {
-                        error!("Failed to fetch export columns: {}", error);
+                    Err(_) => {
+                        error!("Failed to fetch export columns");
                     }
                 }
             })

@@ -1,3 +1,6 @@
+#[path = "bounded_rows.rs"]
+mod bounded_rows;
+use crate::query_log;
 use std::fs;
 use std::io::BufReader;
 use std::path::Path;
@@ -17,7 +20,7 @@ use rustls::{
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, Config, NoTls, Row, Statement, config::SslMode, types::Type};
 use tokio_postgres_rustls::MakeRustlsConnect;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
@@ -26,7 +29,7 @@ use crate::executor::{
 };
 use crate::rustls_provider::ensure_rustls_crypto_provider;
 use crate::ssh_tunnel::resolve_connection_target;
-use crate::{DatabasePlugin, format_message, truncate_str};
+use crate::{DatabasePlugin, format_message};
 use ssh::LocalPortForwardTunnel;
 use tokio::sync::mpsc;
 
@@ -208,11 +211,8 @@ impl PostgresDbConnection {
             native_error_count
         );
 
-        for error in native_certificates.errors {
-            warn!(
-                "[PostgreSQL] Failed to load native root certificate: {}",
-                error
-            );
+        for _error in native_certificates.errors {
+            query_log::failure("postgresql", "tls_roots", None);
         }
         for certificate in native_certificates.certs {
             root_store.add(certificate).map_err(|error| {
@@ -420,61 +420,45 @@ impl PostgresDbConnection {
         }
     }
 
-    /// PG 简单查询协议会在服务端完整返回后才交给驱动，无法游标级停读；
-    /// 这里对已物化的行做截断并如实置 `truncated`，物化超限时记录降级日志。
-    /// SELECT/CTE 语句已在 SQL 层追加探针 LIMIT N+1（见 `apply_query_max_rows`）：
-    /// 服务端最多吐 N+1 行，超 N 即可判定截断；不可注入的语句（数据修改类
-    /// CTE、FOR UPDATE 等）则依赖此处的物化后截断兜底。
+    /// Drain the extended-protocol stream so late errors reach the caller and its
+    /// transaction rollback path. Convert and retain only the requested row limit;
+    /// statement metadata remains available for empty results.
+    async fn query_rows<C: tokio_postgres::GenericClient + Sync>(
+        client: &C,
+        stmt: &Statement,
+        max_rows: Option<usize>,
+    ) -> Result<(Vec<Vec<Option<String>>>, bool), tokio_postgres::Error> {
+        let stream = client.query_raw(stmt, std::iter::empty::<&str>()).await?;
+        bounded_rows::collect_rows(stream, max_rows, |row| {
+            (0..stmt.columns().len())
+                .map(|index| Self::extract_value(&row, index))
+                .collect()
+        })
+        .await
+    }
+
     fn build_query_result(
         stmt: &Statement,
-        rows: Vec<Row>,
+        (rows, truncated): (Vec<Vec<Option<String>>>, bool),
         sql: String,
         elapsed_ms: u128,
-        max_rows: Option<usize>,
+        _max_rows: Option<usize>,
     ) -> SqlResult {
-        let columns: Vec<String> = stmt
+        let columns = stmt
             .columns()
             .iter()
             .map(|col| col.name().to_string())
             .collect();
-
-        let column_meta: Vec<QueryColumnMeta> = stmt
+        let column_meta = stmt
             .columns()
             .iter()
-            .map(|col| {
-                let name = col.name().to_string();
-                let db_type = col.type_().name().to_string();
-                QueryColumnMeta::new(name, db_type)
-            })
+            .map(|col| QueryColumnMeta::new(col.name().to_string(), col.type_().name().to_string()))
             .collect();
-
-        let materialized = rows.len();
-        let mut truncated = false;
-        let extract_row = |row: &Row| {
-            (0..columns.len())
-                .map(|i| Self::extract_value(row, i))
-                .collect()
-        };
-        let all_rows: Vec<Vec<Option<String>>> = match max_rows {
-            Some(max_rows) if materialized > max_rows => {
-                truncated = true;
-                // 只记行数与上限，不记 SQL 文本（查询字面量可能含敏感数据）。
-                // PG 简单查询协议无法游标级停读，物化超限属于已知降级。
-                tracing::debug!(
-                    rows_before = materialized,
-                    max_rows,
-                    "row cap applied after materialization (PostgreSQL simple query protocol)"
-                );
-                rows.iter().take(max_rows).map(extract_row).collect()
-            }
-            _ => rows.iter().map(extract_row).collect(),
-        };
-
         SqlResult::Query(QueryResult {
             sql,
             columns,
             column_meta,
-            rows: all_rows,
+            rows,
             elapsed_ms,
             truncated,
         })
@@ -509,8 +493,8 @@ impl PostgresDbConnection {
     async fn connect_without_tls(pg_config: &Config) -> Result<Client, tokio_postgres::Error> {
         let (client, connection) = pg_config.connect(NoTls).await?;
         tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                error!("[PostgreSQL] Connection error: {}", error);
+            if connection.await.is_err() {
+                query_log::failure("postgresql", "connection", None);
             }
         });
         Ok(client)
@@ -522,8 +506,8 @@ impl PostgresDbConnection {
     ) -> Result<Client, tokio_postgres::Error> {
         let (client, connection) = pg_config.connect(tls_connector).await?;
         tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                error!("[PostgreSQL] Connection error: {}", error);
+            if connection.await.is_err() {
+                query_log::failure("postgresql", "connection", None);
             }
         });
         Ok(client)
@@ -601,7 +585,7 @@ impl DbConnection for PostgresDbConnection {
                 let client = Self::connect_without_tls(&pg_config)
                     .await
                     .map_err(|error| {
-                        error!("[PostgreSQL] Connection failed: {}", error);
+                        query_log::failure("postgresql", "connection", None);
                         DbError::connection_with_source("failed to connect", error)
                     })?;
                 info!(
@@ -629,17 +613,14 @@ impl DbConnection for PostgresDbConnection {
                     Err(error) if Self::is_certificate_verification_error(&error) => {
                         // 证书错误意味着对端身份或信任链不可信，不能把它当成
                         // “服务端不支持 TLS”而降级，否则中间人可主动触发明文重连。
-                        error!(
-                            "[PostgreSQL] TLS certificate verification failed; plaintext fallback disabled: {}",
-                            error
-                        );
+                        query_log::failure("postgresql", "tls", None);
                         return Err(DbError::connection_with_source(
                             "TLS certificate verification failed; plaintext fallback is disabled",
                             error,
                         ));
                     }
                     Err(error) => {
-                        error!("[PostgreSQL] Connection failed: {}", error);
+                        query_log::failure("postgresql", "connection", None);
                         return Err(DbError::connection_with_source("failed to connect", error));
                     }
                 }
@@ -656,7 +637,7 @@ impl DbConnection for PostgresDbConnection {
                 let client = Self::connect_with_tls(&pg_config, tls_connector)
                     .await
                     .map_err(|error| {
-                        error!("[PostgreSQL] Connection failed: {}", error);
+                        query_log::failure("postgresql", "connection", None);
                         DbError::connection_with_source("failed to connect", error)
                     })?;
                 info!(
@@ -717,7 +698,7 @@ impl DbConnection for PostgresDbConnection {
         if options.transactional {
             debug!("[PostgreSQL] Starting transaction...");
             let tx = client.transaction().await.map_err(|e| {
-                error!("[PostgreSQL] Failed to begin transaction: {}", e);
+                query_log::failure("postgresql", "transaction", None);
                 DbError::transaction_with_source("failed to begin transaction", e)
             })?;
 
@@ -735,16 +716,12 @@ impl DbConnection for PostgresDbConnection {
                 );
                 let sql = sql_to_execute.as_ref();
 
-                let sql_preview = if sql.len() > 200 {
-                    format!("{}...", truncate_str(&sql, 200))
-                } else {
-                    sql.to_string()
-                };
+                let query_fingerprint = query_log::fingerprint(&sql);
                 debug!(
                     "[PostgreSQL] TX executing statement {}/{}, {}",
                     idx + 1,
                     statements.len(),
-                    sql_preview
+                    query_fingerprint
                 );
                 let start = Instant::now();
 
@@ -765,10 +742,7 @@ impl DbConnection for PostgresDbConnection {
                                     )
                                 }
                                 Err(e) => {
-                                    error!(
-                                        "[PostgreSQL] TX execute failed: {}, SQL: {}",
-                                        e, sql_preview
-                                    );
+                                    query_log::failure("postgresql", "query", Some(&sql));
                                     SqlResult::Error(SqlErrorInfo {
                                         sql: sql.to_string(),
                                         message: e.to_string(),
@@ -776,12 +750,12 @@ impl DbConnection for PostgresDbConnection {
                                 }
                             }
                         } else {
-                            match tx.query(&stmt, &[]).await {
+                            match Self::query_rows(&tx, &stmt, options.max_rows).await {
                                 Ok(rows) => {
                                     let elapsed_ms = start.elapsed().as_millis();
                                     debug!(
                                         "[PostgreSQL] TX query completed: {} rows, {}ms",
-                                        rows.len(),
+                                        rows.0.len(),
                                         elapsed_ms
                                     );
                                     Self::build_query_result(
@@ -793,10 +767,7 @@ impl DbConnection for PostgresDbConnection {
                                     )
                                 }
                                 Err(e) => {
-                                    error!(
-                                        "[PostgreSQL] TX query failed: {}, SQL: {}",
-                                        e, sql_preview
-                                    );
+                                    query_log::failure("postgresql", "query", Some(&sql));
                                     SqlResult::Error(SqlErrorInfo {
                                         sql: sql.to_string(),
                                         message: e.to_string(),
@@ -806,10 +777,7 @@ impl DbConnection for PostgresDbConnection {
                         }
                     }
                     Err(e) => {
-                        error!(
-                            "[PostgreSQL] TX prepare failed: {}, SQL: {}",
-                            e, sql_preview
-                        );
+                        query_log::failure("postgresql", "prepare", Some(&sql));
                         SqlResult::Error(SqlErrorInfo {
                             sql: sql.to_string(),
                             message: e.to_string(),
@@ -834,14 +802,14 @@ impl DbConnection for PostgresDbConnection {
             if has_error {
                 debug!("[PostgreSQL] Rolling back transaction...");
                 tx.rollback().await.map_err(|e| {
-                    error!("[PostgreSQL] Failed to rollback: {}", e);
+                    query_log::failure("postgresql", "rollback", None);
                     DbError::transaction_with_source("failed to rollback", e)
                 })?;
                 debug!("[PostgreSQL] Transaction rolled back");
             } else {
                 debug!("[PostgreSQL] Committing transaction...");
                 tx.commit().await.map_err(|e| {
-                    error!("[PostgreSQL] Failed to commit: {}", e);
+                    query_log::failure("postgresql", "commit", None);
                     DbError::transaction_with_source("failed to commit", e)
                 })?;
                 debug!("[PostgreSQL] Transaction committed");
@@ -861,16 +829,10 @@ impl DbConnection for PostgresDbConnection {
                 );
                 let sql = sql_to_execute.as_ref();
 
-                let sql_preview = if sql.len() > 200 {
-                    format!("{}...", truncate_str(&sql, 200))
-                } else {
-                    sql.to_string()
-                };
-
                 // PostgreSQL doesn't have USE statement, but has SET search_path
                 let sql_upper = sql.to_uppercase();
                 if sql_upper.starts_with("SET SEARCH_PATH") {
-                    debug!("[PostgreSQL] Executing search_path: {}", sql);
+                    debug!(query_fingerprint = %query_log::fingerprint(sql), "changing search path");
                     let start = Instant::now();
                     match client.execute(sql, &[]).await {
                         Ok(_) => {
@@ -884,10 +846,7 @@ impl DbConnection for PostgresDbConnection {
                             }));
                         }
                         Err(e) => {
-                            error!(
-                                "[PostgreSQL] Failed to change search path: {}, SQL: {}",
-                                e, sql_preview
-                            );
+                            query_log::failure("postgresql", "query", Some(&sql));
                             results.push(SqlResult::Error(SqlErrorInfo {
                                 sql: sql.to_string(),
                                 message: e.to_string(),
@@ -928,10 +887,7 @@ impl DbConnection for PostgresDbConnection {
                                     )
                                 }
                                 Err(e) => {
-                                    error!(
-                                        "[PostgreSQL] Execute failed: {}, SQL: {}",
-                                        e, sql_preview
-                                    );
+                                    query_log::failure("postgresql", "query", Some(&sql));
                                     results.push(SqlResult::Error(SqlErrorInfo {
                                         sql: sql.to_string(),
                                         message: e.to_string(),
@@ -947,12 +903,12 @@ impl DbConnection for PostgresDbConnection {
                                 }
                             }
                         } else {
-                            match client.query(&stmt, &[]).await {
+                            match Self::query_rows(client, &stmt, options.max_rows).await {
                                 Ok(rows) => {
                                     let elapsed_ms = start.elapsed().as_millis();
                                     debug!(
                                         "[PostgreSQL] Query completed: {} rows, {}ms",
-                                        rows.len(),
+                                        rows.0.len(),
                                         elapsed_ms
                                     );
                                     Self::build_query_result(
@@ -964,10 +920,7 @@ impl DbConnection for PostgresDbConnection {
                                     )
                                 }
                                 Err(e) => {
-                                    error!(
-                                        "[PostgreSQL] Query failed: {}, SQL: {}",
-                                        e, sql_preview
-                                    );
+                                    query_log::failure("postgresql", "query", Some(&sql));
                                     results.push(SqlResult::Error(SqlErrorInfo {
                                         sql: sql.to_string(),
                                         message: e.to_string(),
@@ -985,7 +938,7 @@ impl DbConnection for PostgresDbConnection {
                         }
                     }
                     Err(e) => {
-                        error!("[PostgreSQL] Prepare failed: {}, SQL: {}", e, sql_preview);
+                        query_log::failure("postgresql", "prepare", Some(&sql));
                         results.push(SqlResult::Error(SqlErrorInfo {
                             sql: sql.to_string(),
                             message: e.to_string(),
@@ -1027,12 +980,8 @@ impl DbConnection for PostgresDbConnection {
 
         let start = Instant::now();
         let query_string = query.to_string();
-        let sql_preview = if query.len() > 200 {
-            format!("{}...", truncate_str(query, 200))
-        } else {
-            query.to_string()
-        };
-        debug!("[PostgreSQL] Executing query: {}", sql_preview);
+        let query_fingerprint = query_log::fingerprint(&query);
+        debug!(database = "postgresql", %query_fingerprint, "executing query");
 
         match client.prepare(&query_string).await {
             Ok(stmt) => {
@@ -1051,7 +1000,7 @@ impl DbConnection for PostgresDbConnection {
                             ))
                         }
                         Err(e) => {
-                            error!("[PostgreSQL] Execute failed: {}, SQL: {}", e, sql_preview);
+                            query_log::failure("postgresql", "query", Some(&query_string));
                             Ok(SqlResult::Error(SqlErrorInfo {
                                 sql: query_string,
                                 message: e.to_string(),
@@ -1059,12 +1008,12 @@ impl DbConnection for PostgresDbConnection {
                         }
                     }
                 } else {
-                    match client.query(&stmt, &vec![]).await {
+                    match Self::query_rows(client, &stmt, None).await {
                         Ok(rows) => {
                             let elapsed_ms = start.elapsed().as_millis();
                             debug!(
                                 "[PostgreSQL] Query completed: {} rows, {}ms",
-                                rows.len(),
+                                rows.0.len(),
                                 elapsed_ms
                             );
                             Ok(Self::build_query_result(
@@ -1078,7 +1027,7 @@ impl DbConnection for PostgresDbConnection {
                             ))
                         }
                         Err(e) => {
-                            error!("[PostgreSQL] Query failed: {}, SQL: {}", e, sql_preview);
+                            query_log::failure("postgresql", "query", Some(&query_string));
                             Ok(SqlResult::Error(SqlErrorInfo {
                                 sql: query_string,
                                 message: e.to_string(),
@@ -1088,7 +1037,7 @@ impl DbConnection for PostgresDbConnection {
                 }
             }
             Err(e) => {
-                error!("[PostgreSQL] Prepare failed: {}, SQL: {}", e, sql_preview);
+                query_log::failure("postgresql", "prepare", Some(&query_string));
                 Ok(SqlResult::Error(SqlErrorInfo {
                     sql: query_string,
                     message: e.to_string(),
@@ -1106,7 +1055,7 @@ impl DbConnection for PostgresDbConnection {
             .query_one("SELECT current_database()", &[])
             .await
             .map_err(|e| {
-                error!("[PostgreSQL] Failed to get current database: {}", e);
+                query_log::failure("postgresql", "query", None);
                 DbError::query_with_source("failed to get current database", e)
             })?;
 
@@ -1118,7 +1067,7 @@ impl DbConnection for PostgresDbConnection {
     async fn switch_database(&self, _database: &str) -> Result<(), DbError> {
         // PostgreSQL doesn't support switching databases within a connection
         // The connection must be recreated to connect to a different database
-        error!("[PostgreSQL] Attempted to switch database - not supported");
+        query_log::failure("postgresql", "unsupported", None);
         Err(DbError::NotSupported(
             "PostgreSQL does not support switching databases within a connection. Please create a new connection.".to_string()
         ))
@@ -1130,9 +1079,9 @@ impl DbConnection for PostgresDbConnection {
         let client = guard.as_mut().ok_or(DbError::NotConnected)?;
 
         let sql = format!("SET search_path TO \"{}\"", schema.replace("\"", "\"\""));
-        debug!("[PostgreSQL] Executing: {}", sql);
+        debug!(query_fingerprint = %query_log::fingerprint(&sql), "changing schema");
         client.execute(&sql, &[]).await.map_err(|e| {
-            error!("[PostgreSQL] Failed to switch schema: {}, SQL: {}", e, sql);
+            query_log::failure("postgresql", "query", Some(&sql));
             DbError::query_with_source("failed to switch schema", e)
         })?;
 
@@ -1168,7 +1117,7 @@ impl DbConnection for PostgresDbConnection {
             if options.transactional {
                 debug!("[PostgreSQL] Starting transaction for streaming...");
                 let tx = client.transaction().await.map_err(|e| {
-                    error!("[PostgreSQL] Failed to begin transaction: {}", e);
+                    query_log::failure("postgresql", "transaction", None);
                     DbError::transaction_with_source("failed to begin transaction", e)
                 })?;
 
@@ -1195,11 +1144,6 @@ impl DbConnection for PostgresDbConnection {
                     };
 
                     current += 1;
-                    let sql_preview = if sql.len() > 200 {
-                        format!("{}...", truncate_str(&sql, 200))
-                    } else {
-                        sql.clone()
-                    };
                     debug!("[PostgreSQL] Streaming TX statement {}", current);
                     let start = Instant::now();
 
@@ -1223,10 +1167,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming TX execute failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1234,7 +1175,7 @@ impl DbConnection for PostgresDbConnection {
                                     }
                                 }
                             } else {
-                                match tx.query(&stmt, &[]).await {
+                                match Self::query_rows(&tx, &stmt, options.max_rows).await {
                                     Ok(rows) => {
                                         let elapsed_ms = start.elapsed().as_millis();
                                         Self::build_query_result(
@@ -1246,10 +1187,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming TX query failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1259,10 +1197,7 @@ impl DbConnection for PostgresDbConnection {
                             }
                         }
                         Err(e) => {
-                            error!(
-                                "[PostgreSQL] Streaming TX prepare failed: {}, SQL: {}",
-                                e, sql_preview
-                            );
+                            query_log::failure("postgresql", "prepare", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),
@@ -1330,11 +1265,6 @@ impl DbConnection for PostgresDbConnection {
                     };
 
                     current += 1;
-                    let sql_preview = if sql.len() > 200 {
-                        format!("{}...", truncate_str(&sql, 200))
-                    } else {
-                        sql.clone()
-                    };
                     debug!("[PostgreSQL] Streaming statement {}", current);
                     let start = Instant::now();
 
@@ -1358,10 +1288,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming execute failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1369,7 +1296,7 @@ impl DbConnection for PostgresDbConnection {
                                     }
                                 }
                             } else {
-                                match client.query(&stmt, &[]).await {
+                                match Self::query_rows(client, &stmt, options.max_rows).await {
                                     Ok(rows) => {
                                         let elapsed_ms = start.elapsed().as_millis();
                                         Self::build_query_result(
@@ -1381,10 +1308,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming query failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1394,10 +1318,7 @@ impl DbConnection for PostgresDbConnection {
                             }
                         }
                         Err(e) => {
-                            error!(
-                                "[PostgreSQL] Streaming prepare failed: {}, SQL: {}",
-                                e, sql_preview
-                            );
+                            query_log::failure("postgresql", "prepare", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),
@@ -1431,7 +1352,7 @@ impl DbConnection for PostgresDbConnection {
             if options.transactional {
                 debug!("[PostgreSQL] Starting transaction for streaming...");
                 let tx = client.transaction().await.map_err(|e| {
-                    error!("[PostgreSQL] Failed to begin transaction: {}", e);
+                    query_log::failure("postgresql", "transaction", None);
                     DbError::transaction_with_source("failed to begin transaction", e)
                 })?;
 
@@ -1439,11 +1360,6 @@ impl DbConnection for PostgresDbConnection {
 
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
-                    let sql_preview = if sql.len() > 200 {
-                        format!("{}...", truncate_str(&sql, 200))
-                    } else {
-                        sql.clone()
-                    };
                     debug!("[PostgreSQL] Streaming TX statement {}/{}", current, total);
                     let start = Instant::now();
 
@@ -1467,10 +1383,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming TX execute failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1478,7 +1391,7 @@ impl DbConnection for PostgresDbConnection {
                                     }
                                 }
                             } else {
-                                match tx.query(&stmt, &[]).await {
+                                match Self::query_rows(&tx, &stmt, options.max_rows).await {
                                     Ok(rows) => {
                                         let elapsed_ms = start.elapsed().as_millis();
                                         Self::build_query_result(
@@ -1490,10 +1403,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming TX query failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1503,10 +1413,7 @@ impl DbConnection for PostgresDbConnection {
                             }
                         }
                         Err(e) => {
-                            error!(
-                                "[PostgreSQL] Streaming TX prepare failed: {}, SQL: {}",
-                                e, sql_preview
-                            );
+                            query_log::failure("postgresql", "prepare", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),
@@ -1549,11 +1456,6 @@ impl DbConnection for PostgresDbConnection {
             } else {
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
-                    let sql_preview = if sql.len() > 200 {
-                        format!("{}...", truncate_str(&sql, 200))
-                    } else {
-                        sql.clone()
-                    };
                     debug!("[PostgreSQL] Streaming statement {}/{}", current, total);
                     let start = Instant::now();
 
@@ -1577,10 +1479,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming execute failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1588,7 +1487,7 @@ impl DbConnection for PostgresDbConnection {
                                     }
                                 }
                             } else {
-                                match client.query(&stmt, &[]).await {
+                                match Self::query_rows(client, &stmt, options.max_rows).await {
                                     Ok(rows) => {
                                         let elapsed_ms = start.elapsed().as_millis();
                                         Self::build_query_result(
@@ -1600,10 +1499,7 @@ impl DbConnection for PostgresDbConnection {
                                         )
                                     }
                                     Err(e) => {
-                                        error!(
-                                            "[PostgreSQL] Streaming query failed: {}, SQL: {}",
-                                            e, sql_preview
-                                        );
+                                        query_log::failure("postgresql", "query", Some(&sql));
                                         SqlResult::Error(SqlErrorInfo {
                                             sql: sql.clone(),
                                             message: e.to_string(),
@@ -1613,10 +1509,7 @@ impl DbConnection for PostgresDbConnection {
                             }
                         }
                         Err(e) => {
-                            error!(
-                                "[PostgreSQL] Streaming prepare failed: {}, SQL: {}",
-                                e, sql_preview
-                            );
+                            query_log::failure("postgresql", "prepare", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),

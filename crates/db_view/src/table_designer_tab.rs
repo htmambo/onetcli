@@ -257,10 +257,6 @@ fn extract_scale_from_type_str(data_type: &str) -> Option<u32> {
     None
 }
 
-fn column_order_snapshot(design: &TableDesign) -> Vec<&str> {
-    design.columns.iter().map(|col| col.name.as_str()).collect()
-}
-
 pub struct TableDesigner {
     title: SharedString,
     focus_handle: FocusHandle,
@@ -700,18 +696,13 @@ impl TableDesigner {
 
         if let Some(original) = &self.original_design {
             if Self::sql_has_changes(&sql) {
-                let original_order = column_order_snapshot(original);
-                let current_order = column_order_snapshot(&design);
                 tracing::warn!(
                     target: "table_designer_diag",
-                    table = %design.table_name,
                     database_type = ?self.config.database_type,
-                    ?column_renames,
-                    ?original_order,
-                    ?current_order,
-                    original_columns = ?original.columns,
-                    current_columns = ?design.columns,
-                    sql = %sql,
+                    renamed_columns = column_renames.len(),
+                    original_columns = original.columns.len(),
+                    current_columns = design.columns.len(),
+                    sql_bytes = sql.len(),
                     "[table_designer_diag] existing table preview detected diff"
                 );
             }

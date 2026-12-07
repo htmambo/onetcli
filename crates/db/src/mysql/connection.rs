@@ -1,3 +1,4 @@
+use crate::query_log;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
@@ -19,7 +20,7 @@ use crate::executor::{
 };
 use crate::rustls_provider::ensure_rustls_crypto_provider;
 use crate::ssh_tunnel::{resolve_connection_target, resolve_tunnel_destination};
-use crate::{DatabasePlugin, format_message, truncate_str};
+use crate::{DatabasePlugin, format_message};
 use ssh::LocalPortForwardTunnel;
 
 fn is_mysql_access_denied(message: &str) -> bool {
@@ -355,12 +356,8 @@ impl MysqlDbConnection {
     ) -> Result<SqlResult, DbError> {
         let start = Instant::now();
         let sql_string = sql.to_string();
-        let sql_preview = if sql.len() > 1000 {
-            format!("{}...", truncate_str(sql, 1000))
-        } else {
-            sql.to_string()
-        };
-        debug!("[MySQL] Executing SQL: {}", sql_preview);
+        let query_fingerprint = query_log::fingerprint(&sql);
+        debug!(database = "mysql", %query_fingerprint, "executing query");
 
         match conn.query_iter(sql).await {
             Ok(query_result) => {
@@ -369,10 +366,7 @@ impl MysqlDbConnection {
                 Self::process_query_result(query_result, sql_string, elapsed_ms, max_rows).await
             }
             Err(e) => {
-                error!(
-                    "[MySQL] Query execution failed: {}, SQL: {}",
-                    e, sql_preview
-                );
+                query_log::failure("mysql", "query", Some(&sql));
                 Ok(SqlResult::Error(SqlErrorInfo {
                     sql: sql_string,
                     message: e.to_string(),
@@ -426,7 +420,11 @@ impl DbConnection for MysqlDbConnection {
 
         let init_commands = Self::build_init_commands(config)?;
         if !init_commands.is_empty() {
-            debug!("[MySQL] Applying init commands: {:?}", init_commands);
+            debug!(
+                database = "mysql",
+                count = init_commands.len(),
+                "applying init commands"
+            );
             opts_builder = opts_builder.init(init_commands);
         }
 
@@ -445,7 +443,7 @@ impl DbConnection for MysqlDbConnection {
         let conn = match conn_result {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
-                error!("[MySQL] Connection failed: {}", e);
+                query_log::failure("mysql", "connection", None);
                 let message = Self::enrich_connect_error_message(config, &e.to_string());
                 return Err(DbError::Connection {
                     message: format!("failed to connect: {message}"),
@@ -453,10 +451,7 @@ impl DbConnection for MysqlDbConnection {
                 });
             }
             Err(_) => {
-                error!(
-                    "[MySQL] Connection timed out after {}s",
-                    connect_timeout_secs
-                );
+                query_log::failure("mysql", "connection_timeout", None);
                 return Err(DbError::connection(format!(
                     "connection timed out after {}s",
                     connect_timeout_secs
@@ -482,7 +477,7 @@ impl DbConnection for MysqlDbConnection {
 
         if let Some(conn) = conn_opt {
             conn.disconnect().await.map_err(|e| {
-                error!("[MySQL] Disconnect failed: {}", e);
+                query_log::failure("mysql", "connection", None);
                 DbError::connection_with_source("failed to disconnect", e)
             })?;
         }
@@ -522,7 +517,7 @@ impl DbConnection for MysqlDbConnection {
                 .start_transaction(Default::default())
                 .await
                 .map_err(|e| {
-                    error!("[MySQL] Failed to begin transaction: {}", e);
+                    query_log::failure("mysql", "transaction", None);
                     DbError::transaction_with_source("failed to begin transaction", e)
                 })?;
 
@@ -539,16 +534,12 @@ impl DbConnection for MysqlDbConnection {
                     plugin.is_query_statement(sql),
                 );
                 let sql_to_execute = sql_to_execute.as_ref();
-                let sql_preview = if sql_to_execute.len() > 200 {
-                    format!("{}...", truncate_str(sql_to_execute, 200))
-                } else {
-                    sql_to_execute.to_string()
-                };
+                let query_fingerprint = query_log::fingerprint(&sql_to_execute);
                 debug!(
                     "[MySQL] TX executing statement {}/{}: {}",
                     idx + 1,
                     statements.len(),
-                    sql_preview
+                    query_fingerprint
                 );
                 let start = Instant::now();
 
@@ -565,10 +556,7 @@ impl DbConnection for MysqlDbConnection {
                         {
                             Ok(result) => result,
                             Err(e) => {
-                                error!(
-                                    "[MySQL] TX failed to process result: {}, SQL: {}",
-                                    e, sql_preview
-                                );
+                                query_log::failure("mysql", "query", Some(&sql_to_execute));
                                 SqlResult::Error(SqlErrorInfo {
                                     sql: sql.to_string(),
                                     message: e.to_string(),
@@ -577,10 +565,7 @@ impl DbConnection for MysqlDbConnection {
                         }
                     }
                     Err(e) => {
-                        error!(
-                            "[MySQL] TX query execution failed: {}, SQL: {}",
-                            e, sql_preview
-                        );
+                        query_log::failure("mysql", "query", Some(&sql_to_execute));
                         SqlResult::Error(SqlErrorInfo {
                             sql: sql.to_string(),
                             message: e.to_string(),
@@ -605,14 +590,14 @@ impl DbConnection for MysqlDbConnection {
             if has_error {
                 debug!("[MySQL] Rolling back transaction...");
                 tx.rollback().await.map_err(|e| {
-                    error!("[MySQL] Failed to rollback: {}", e);
+                    query_log::failure("mysql", "rollback", None);
                     DbError::transaction_with_source("failed to rollback", e)
                 })?;
                 debug!("[MySQL] Transaction rolled back");
             } else {
                 debug!("[MySQL] Committing transaction...");
                 tx.commit().await.map_err(|e| {
-                    error!("[MySQL] Failed to commit: {}", e);
+                    query_log::failure("mysql", "commit", None);
                     DbError::transaction_with_source("failed to commit", e)
                 })?;
                 debug!("[MySQL] Transaction committed");
@@ -686,7 +671,7 @@ impl DbConnection for MysqlDbConnection {
 
         let result: Option<Option<String>> =
             conn.query_first("SELECT DATABASE()").await.map_err(|e| {
-                error!("[MySQL] Failed to get current database: {}", e);
+                query_log::failure("mysql", "query", None);
                 DbError::query_with_source("failed to get current database", e)
             })?;
 
@@ -701,9 +686,9 @@ impl DbConnection for MysqlDbConnection {
         let conn = guard.as_mut().ok_or(DbError::NotConnected)?;
 
         let sql = format!("USE `{}`", database.replace("`", "``"));
-        debug!("[MySQL] Executing: {}", sql);
+        debug!(query_fingerprint = %query_log::fingerprint(&sql), "changing database");
         conn.query_drop(&sql).await.map_err(|e| {
-            error!("[MySQL] Failed to switch database: {}, SQL: {}", e, sql);
+            query_log::failure("mysql", "query", Some(&sql));
             DbError::query_with_source("failed to switch database", e)
         })?;
 
@@ -742,7 +727,7 @@ impl DbConnection for MysqlDbConnection {
                     .start_transaction(Default::default())
                     .await
                     .map_err(|e| {
-                        error!("[MySQL] Failed to begin transaction: {}", e);
+                        query_log::failure("mysql", "transaction", None);
                         DbError::transaction_with_source("failed to begin transaction", e)
                     })?;
 
@@ -769,11 +754,6 @@ impl DbConnection for MysqlDbConnection {
                     };
 
                     current += 1;
-                    let sql_preview = if sql.len() > 200 {
-                        format!("{}...", truncate_str(&sql, 200))
-                    } else {
-                        sql.clone()
-                    };
                     debug!("[MySQL] Streaming TX statement {}", current);
                     let start = Instant::now();
 
@@ -801,10 +781,7 @@ impl DbConnection for MysqlDbConnection {
                             {
                                 Ok(result) => result,
                                 Err(e) => {
-                                    error!(
-                                        "[MySQL] Streaming TX failed to process result: {}, SQL: {}",
-                                        e, sql_preview
-                                    );
+                                    query_log::failure("mysql", "query", Some(&sql));
                                     SqlResult::Error(SqlErrorInfo {
                                         sql: sql.clone(),
                                         message: e.to_string(),
@@ -813,10 +790,7 @@ impl DbConnection for MysqlDbConnection {
                             }
                         }
                         Err(e) => {
-                            error!(
-                                "[MySQL] Streaming TX query failed: {}, SQL: {}",
-                                e, sql_preview
-                            );
+                            query_log::failure("mysql", "query", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),
@@ -901,15 +875,7 @@ impl DbConnection for MysqlDbConnection {
                     {
                         Ok(r) => r,
                         Err(e) => {
-                            let sql_preview = if sql.len() > 200 {
-                                format!("{}...", truncate_str(&sql, 200))
-                            } else {
-                                sql.clone()
-                            };
-                            error!(
-                                "[MySQL] Streaming statement {} failed: {}, SQL: {}",
-                                current, e, sql_preview
-                            );
+                            query_log::failure("mysql", "query", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),
@@ -950,7 +916,7 @@ impl DbConnection for MysqlDbConnection {
                     .start_transaction(Default::default())
                     .await
                     .map_err(|e| {
-                        error!("[MySQL] Failed to begin transaction: {}", e);
+                        query_log::failure("mysql", "transaction", None);
                         DbError::transaction_with_source("failed to begin transaction", e)
                     })?;
 
@@ -958,11 +924,6 @@ impl DbConnection for MysqlDbConnection {
 
                 for (index, sql) in statements.into_iter().enumerate() {
                     let current = index + 1;
-                    let sql_preview = if sql.len() > 200 {
-                        format!("{}...", truncate_str(&sql, 200))
-                    } else {
-                        sql.clone()
-                    };
                     debug!("[MySQL] Streaming TX statement {}/{}", current, total);
                     let start = Instant::now();
 
@@ -990,10 +951,7 @@ impl DbConnection for MysqlDbConnection {
                             {
                                 Ok(result) => result,
                                 Err(e) => {
-                                    error!(
-                                        "[MySQL] Streaming TX failed to process result: {}, SQL: {}",
-                                        e, sql_preview
-                                    );
+                                    query_log::failure("mysql", "query", Some(&sql));
                                     SqlResult::Error(SqlErrorInfo {
                                         sql: sql.clone(),
                                         message: e.to_string(),
@@ -1002,10 +960,7 @@ impl DbConnection for MysqlDbConnection {
                             }
                         }
                         Err(e) => {
-                            error!(
-                                "[MySQL] Streaming TX query failed: {}, SQL: {}",
-                                e, sql_preview
-                            );
+                            query_log::failure("mysql", "query", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),
@@ -1065,15 +1020,7 @@ impl DbConnection for MysqlDbConnection {
                     {
                         Ok(r) => r,
                         Err(e) => {
-                            let sql_preview = if sql.len() > 200 {
-                                format!("{}...", truncate_str(&sql, 200))
-                            } else {
-                                sql.clone()
-                            };
-                            error!(
-                                "[MySQL] Streaming statement {}/{} failed: {}, SQL: {}",
-                                current, total, e, sql_preview
-                            );
+                            query_log::failure("mysql", "query", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.clone(),
                                 message: e.to_string(),

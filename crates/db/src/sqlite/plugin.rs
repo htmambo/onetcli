@@ -794,7 +794,10 @@ impl DatabasePlugin for SqlitePlugin {
         table: &str,
     ) -> Result<Vec<ColumnInfo>> {
         let sql = format!("PRAGMA table_info(\"{}\")", table);
-        tracing::info!("SQLite list_columns: executing SQL: {}", sql);
+        tracing::info!(
+            operation = "list_columns",
+            "Querying SQLite column metadata"
+        );
 
         let result = connection
             .query(&sql)
@@ -806,7 +809,7 @@ impl DatabasePlugin for SqlitePlugin {
             match &result {
                 SqlResult::Query(_) => "Query",
                 SqlResult::Exec(_) => "Exec",
-                SqlResult::Error(e) => &e.message,
+                SqlResult::Error(_) => "Error",
             }
         );
 

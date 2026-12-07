@@ -1052,8 +1052,8 @@ impl DatabaseEventHandler {
                         });
                     });
                 }
-                Err(err) => {
-                    error!("{}", err);
+                Err(_) => {
+                    error!("Failed to fetch export columns");
                 }
             };
         })

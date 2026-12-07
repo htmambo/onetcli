@@ -466,9 +466,8 @@ impl FilterState {
     pub fn to_where_clause(&self, quote: IdentifierQuote) -> String {
         let sql = self.root.to_sql(quote).unwrap_or_default();
         tracing::debug!(
-            "[FilterState] to_where_clause: {} conditions, WHERE=\"{}\"",
-            self.root.children.len(),
-            sql
+            condition_count = self.root.children.len(),
+            "Building table filter"
         );
         sql
     }
@@ -485,11 +484,7 @@ impl FilterState {
             .map(|s| s.to_sql(quote))
             .collect::<Vec<_>>()
             .join(", ");
-        tracing::info!(
-            "[FilterState] to_order_by_clause: {} sorts, ORDER BY=\"{}\"",
-            self.sorts.len(),
-            sql
-        );
+        tracing::info!(sort_count = self.sorts.len(), "Building table sort");
         sql
     }
 

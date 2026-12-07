@@ -1,3 +1,4 @@
+use crate::query_log;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -6,14 +7,14 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use rust_i18n::t;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 use crate::connection::{DbConnection, DbError, StreamingProgress};
 use crate::executor::{
     ExecOptions, ExecResult, QueryColumnMeta, QueryResult, RowCap, SqlErrorInfo, SqlResult,
     SqlSource, apply_query_max_rows,
 };
-use crate::{DatabasePlugin, format_message, truncate_str};
+use crate::{DatabasePlugin, format_message};
 use one_core::storage::DbConnectionConfig;
 
 pub struct SqliteDbConnection {
@@ -109,12 +110,6 @@ impl SqliteDbConnection {
         start: Instant,
         max_rows: Option<usize>,
     ) -> SqlResult {
-        let sql_preview = if sql.len() > 200 {
-            format!("{}...", truncate_str(sql, 200))
-        } else {
-            sql.to_string()
-        };
-
         match conn.prepare(sql) {
             Ok(mut stmt) => {
                 let column_count = stmt.column_count();
@@ -134,7 +129,7 @@ impl SqliteDbConnection {
                             )
                         }
                         Err(e) => {
-                            error!("[SQLite] Execute failed: {}, SQL: {}", e, sql_preview);
+                            query_log::failure("sqlite", "query", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.to_string(),
                                 message: e.to_string(),
@@ -196,7 +191,7 @@ impl SqliteDbConnection {
                             )
                         }
                         Err(e) => {
-                            error!("[SQLite] Query failed: {}, SQL: {}", e, sql_preview);
+                            query_log::failure("sqlite", "query", Some(&sql));
                             SqlResult::Error(SqlErrorInfo {
                                 sql: sql.to_string(),
                                 message: e.to_string(),
@@ -206,7 +201,7 @@ impl SqliteDbConnection {
                 }
             }
             Err(e) => {
-                error!("[SQLite] Prepare failed: {}, SQL: {}", e, sql_preview);
+                query_log::failure("sqlite", "prepare", Some(&sql));
                 SqlResult::Error(SqlErrorInfo {
                     sql: sql.to_string(),
                     message: e.to_string(),
@@ -274,11 +269,11 @@ impl DbConnection for SqliteDbConnection {
         })
         .await
         .map_err(|e| {
-            error!("[SQLite] Task join error: {}", e);
+            query_log::failure("sqlite", "task_join", None);
             DbError::Internal(format!("task join error: {}", e))
         })?
         .map_err(|e| {
-            error!("[SQLite] Connection failed: {}", e);
+            query_log::failure("sqlite", "connection", None);
             DbError::connection_with_source("failed to connect", e)
         })?;
 
@@ -289,7 +284,7 @@ impl DbConnection for SqliteDbConnection {
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(|e| {
-            error!("[SQLite] Failed to set pragmas: {}", e);
+            query_log::failure("sqlite", "query", None);
             DbError::connection_with_source("failed to set pragmas", e)
         })?;
 
@@ -317,7 +312,7 @@ impl DbConnection for SqliteDbConnection {
 
         if let Some(conn) = conn_opt {
             spawn_blocking(move || drop(conn)).await.map_err(|e| {
-                error!("[SQLite] Disconnect failed: {}", e);
+                query_log::failure("sqlite", "connection", None);
                 DbError::Internal(format!("task join error: {}", e))
             })?;
         }
@@ -365,7 +360,7 @@ impl DbConnection for SqliteDbConnection {
             })
             .await
             .map_err(|e| {
-                error!("[SQLite] Task join error: {}", e);
+                query_log::failure("sqlite", "task_join", None);
                 DbError::Internal(format!("task join error: {}", e))
             })??;
         }
@@ -415,7 +410,7 @@ impl DbConnection for SqliteDbConnection {
                     break;
                 }
                 Err(e) => {
-                    error!("[SQLite] Task join error: {}", e);
+                    query_log::failure("sqlite", "task_join", None);
                     exec_error = Some(DbError::Internal(format!("task join error: {}", e)));
                     break;
                 }
@@ -459,7 +454,7 @@ impl DbConnection for SqliteDbConnection {
             })
             .await
             .map_err(|e| {
-                error!("[SQLite] Task join error: {}", e);
+                query_log::failure("sqlite", "task_join", None);
                 DbError::Internal(format!("task join error: {}", e))
             })??;
         }
@@ -493,7 +488,7 @@ impl DbConnection for SqliteDbConnection {
         })
         .await
         .map_err(|e| {
-            error!("[SQLite] Query task join error: {}", e);
+            query_log::failure("sqlite", "task_join", None);
             DbError::Internal(format!("task join error: {}", e))
         })??;
 
@@ -851,3 +846,63 @@ mod streaming_cancellation_tests;
 #[cfg(test)]
 #[path = "row_cap_tests.rs"]
 mod row_cap_tests;
+
+#[cfg(test)]
+// Test setup and assertions must fail fast if their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod sensitive_log_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tracing::{
+        Event, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
+
+    #[derive(Clone)]
+    struct CapturedLogs(Arc<Mutex<String>>);
+    impl Visit for CapturedLogs {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0.lock().unwrap(), "{}={:?} ", field.name(), value);
+        }
+    }
+    impl Subscriber for CapturedLogs {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            Id::from_u64(NEXT.fetch_add(1, Ordering::Relaxed))
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut self.clone());
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn failed_query_logs_omit_sql_and_error_literals_but_ui_keeps_diagnostics() {
+        let logs = CapturedLogs(Arc::new(Mutex::new(String::new())));
+        let conn = Connection::open_in_memory().unwrap();
+        let secret = "FAKE_TOKEN_do_not_log_8264";
+        let sql = format!("SELECT * FROM {secret}");
+        let result = tracing::subscriber::with_default(logs.clone(), || {
+            SqliteDbConnection::execute_statement(&conn, &sql, Instant::now(), Some(1))
+        });
+        let SqlResult::Error(error) = result else {
+            panic!("query must fail")
+        };
+        assert!(error.message.contains(secret));
+        assert_eq!(error.sql, sql);
+        let output = logs.0.lock().unwrap();
+        assert!(!output.contains(secret), "sensitive log: {output}");
+        assert!(!output.contains("SELECT *"), "raw query: {output}");
+        assert!(output.contains("database"));
+        assert!(output.contains("fingerprint"));
+        assert!(output.contains("error_category"));
+    }
+}
