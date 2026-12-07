@@ -8,6 +8,7 @@ use rust_i18n::t;
 use crate::setting_tab::AppSettings;
 use one_core::config::UpdateConfig;
 
+pub(crate) mod bounded;
 mod custom_api;
 mod dialog;
 pub(crate) mod download;
@@ -15,6 +16,8 @@ mod extract;
 mod github_release;
 mod install;
 mod network;
+pub(crate) mod release_auth;
+pub(crate) mod trust;
 mod util;
 
 use custom_api::{
@@ -80,6 +83,7 @@ pub(crate) struct UpdateDialogInfo {
     download_url: Option<String>,
     fallback_download_url: Option<String>,
     expected_sha256: Option<String>,
+    signature_expires_at: Option<u64>,
     /// 发布页面 URL，方便用户手动下载
     release_page_url: Option<String>,
 }
@@ -288,9 +292,18 @@ async fn fetch_github_dialog_info(
     let mut info = github_release_to_dialog_info(&release, current_version)
         .map_err(|err| t!("UpdateGithub.convert_failed", err = err).to_string())?;
     // GitHub 渠道必须提供当前平台 SHA256；缺失时禁止安装，避免下载源被替换后无校验落地。
-    let sha256 = fetch_github_sha256(http_client, &release)
+    let sha256 = fetch_github_sha256(http_client.clone(), &release)
         .await
         .ok_or_else(|| t!("UpdateGithub.sha256sums_unavailable").to_string())?;
+    info.signature_expires_at = release_auth::authorize_release(
+        http_client,
+        info.download_url.as_deref().ok_or("missing release URL")?,
+        "omnihub",
+        &info.latest_version,
+        current_version,
+        &sha256,
+    )
+    .await?;
     info.expected_sha256 = Some(sha256);
     Ok(Some(info))
 }
@@ -304,7 +317,7 @@ async fn fetch_custom_dialog_info(
         return Err(t!("UpdateCheck.custom_api_url_missing").to_string());
     }
 
-    let response = fetch_update_info(http_client, &config.update_url).await?;
+    let response = fetch_update_info(http_client.clone(), &config.update_url).await?;
     let latest_version = parse_version(&response.version).ok_or_else(|| {
         t!(
             "UpdateCheck.version_unparseable",
@@ -327,12 +340,23 @@ async fn fetch_custom_dialog_info(
     let sha256 = select_sha256(&response)
         .ok_or_else(|| t!("UpdateGithub.sha256sums_unavailable").to_string())?;
 
+    let download_url = select_download_url(&response, config.download_url.clone());
+    let signature_expires_at = release_auth::authorize_release(
+        http_client,
+        download_url.as_deref().ok_or("missing release URL")?,
+        "omnihub",
+        &response.version,
+        current_version,
+        &sha256,
+    )
+    .await?;
     Ok(Some(UpdateDialogInfo {
         current_version: current_version.to_string(),
         latest_version: response.version.clone(),
-        download_url: select_download_url(&response, config.download_url.clone()),
+        download_url,
         fallback_download_url: select_fallback_download_url(&response),
         expected_sha256: Some(sha256),
+        signature_expires_at,
         release_page_url: None,
     }))
 }

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::bounded::MAX_PACKAGE_BYTES;
 use futures::AsyncReadExt;
 use gpui::http_client::{AsyncBody, HttpClient, Method, Request, http};
 use rust_i18n::t;
@@ -80,6 +81,9 @@ where
         .and_then(|value| value.parse::<u64>().ok());
 
     let mut body = response.into_body();
+    if total_bytes.is_some_and(|size| size > MAX_PACKAGE_BYTES) {
+        return Err("update package exceeds 2 GiB".into());
+    }
     let mut file = fs::File::create(download_path).await.map_err(|err| {
         t!(
             "UpdateDownload.create_update_file_failed",
@@ -103,6 +107,9 @@ where
             break;
         }
 
+        if downloaded + read as u64 > MAX_PACKAGE_BYTES {
+            return Err("update package exceeds 2 GiB".into());
+        }
         file.write_all(&buffer[..read]).await.map_err(|err| {
             t!(
                 "UpdateDownload.write_update_file_failed",
@@ -165,10 +172,22 @@ where
     Err(last_error.unwrap_or_else(|| t!("UpdateDownload.no_download_source_available").to_string()))
 }
 
-pub(crate) fn build_download_path(version: &str, download_url: &str) -> Result<PathBuf, String> {
+pub(crate) fn build_download_path(
+    version: &str,
+    download_url: &str,
+) -> Result<(PathBuf, tempfile::TempDir), String> {
     let file_name = download_file_name(version, download_url);
-    let dir = std::env::temp_dir().join("omnihub-update");
-    Ok(dir.join(file_name))
+    // Private unpredictable directory prevents another local user precreating
+    // a symlink/file at the installer path. The caller holds the directory guard.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("omnihub-update-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir().map_err(|error| error.to_string())?;
+    Ok((dir.path().join(file_name), dir))
 }
 
 fn download_file_name(version: &str, download_url: &str) -> String {
@@ -206,9 +225,10 @@ fn archive_extension(file_name: &str) -> String {
 }
 
 /// 校验下载文件的 SHA256 哈希值。
-/// 使用同步文件读取——下载文件为本地文件且体积有限，无需异步。
+/// 固定内存分块读取；必须从 blocking worker 调用。
 pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
-    let data = std::fs::read(path).map_err(|err| {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|err| {
         t!(
             "UpdateDownload.read_download_file_failed",
             err = err.to_string()
@@ -216,7 +236,21 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
         .to_string()
     })?;
 
-    let hash = Sha256::digest(&data);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let count = file.read(&mut buffer).map_err(|err| err.to_string())?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > MAX_PACKAGE_BYTES {
+            return Err("update package exceeds 2 GiB".into());
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let hash = hasher.finalize();
     let actual = format!("{:x}", hash);
     let expected_lower = expected.trim().to_lowercase();
 
@@ -230,6 +264,13 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+pub(crate) async fn verify_sha256_background(
+    path: PathBuf,
+    expected: String,
+) -> Result<(), String> {
+    smol::unblock(move || verify_sha256(&path, &expected)).await
 }
 
 async fn cleanup_old_downloads(dir: &Path) {
@@ -254,6 +295,8 @@ async fn cleanup_old_downloads(dir: &Path) {
 }
 
 #[cfg(test)]
+// Test setup and assertions must fail fast if their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::sync::Arc;
 
@@ -261,6 +304,32 @@ mod tests {
 
     use super::{download_file_name, download_update_file_from_sources};
     use crate::update::test_support::FakeHttpClient;
+
+    #[test]
+    fn download_directory_is_private_unique_and_removed_on_drop() {
+        let (path, directory) =
+            super::build_download_path("1.0", "https://example.invalid/a.zip").unwrap();
+        let (other, other_directory) =
+            super::build_download_path("1.0", "https://example.invalid/a.zip").unwrap();
+        assert_ne!(path, other);
+        assert_eq!(path.parent(), Some(directory.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(directory.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        let parent = directory.path().to_owned();
+        drop(directory);
+        assert!(!parent.exists());
+        assert!(other_directory.path().exists());
+    }
 
     #[test]
     fn download_file_name_preserves_tar_gz_suffix() {
@@ -307,5 +376,23 @@ mod tests {
         let content = std::fs::read_to_string(&download_path).expect("读取下载文件失败");
         assert_eq!(content, "payload-ok");
         assert_eq!(client.take_requests().len(), 2);
+    }
+}
+
+#[cfg(test)]
+// Test setup and assertions must fail fast if their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod integrity_tests {
+    use super::*;
+    #[test]
+    fn hashing_covers_multiple_buffers_and_rejects_tampering() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        let bytes = vec![0x5a; 3 * 64 * 1024 + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        assert!(verify_sha256(&path, &expected).is_ok());
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(verify_sha256(&path, &expected).is_err());
     }
 }

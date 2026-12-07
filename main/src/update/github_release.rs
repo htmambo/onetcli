@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use futures::AsyncReadExt;
 use gpui::http_client::{AsyncBody, HttpClient, Method, Request};
 use rust_i18n::t;
 use serde::Deserialize;
@@ -58,11 +57,11 @@ pub(crate) async fn fetch_github_release(
         .map_err(|err| t!("UpdateGithub.send_request_failed", err = err.to_string()).to_string())?;
 
     let status = response.status();
-    let mut body = response.into_body();
-    let mut bytes = Vec::new();
-    body.read_to_end(&mut bytes).await.map_err(|err| {
-        t!("UpdateGithub.read_response_failed", err = err.to_string()).to_string()
-    })?;
+    let bytes = super::bounded::read_metadata(response.into_body())
+        .await
+        .map_err(|err| {
+            t!("UpdateGithub.read_response_failed", err = err.to_string()).to_string()
+        })?;
 
     if !status.is_success() {
         return Err(t!(
@@ -135,9 +134,9 @@ pub(crate) async fn fetch_github_sha256(
         );
         return None;
     }
-    let mut body = response.into_body();
-    let mut bytes = Vec::new();
-    body.read_to_end(&mut bytes).await.ok()?;
+    let bytes = super::bounded::read_metadata(response.into_body())
+        .await
+        .ok()?;
     let text = String::from_utf8(bytes).ok()?;
     match parse_sha256_for(&text, EXPECTED_ARCHIVE_NAME) {
         Some(hash) => Some(hash),
@@ -174,6 +173,7 @@ pub(crate) fn github_release_to_dialog_info(
         download_url: Some(asset.browser_download_url.clone()),
         fallback_download_url: None,
         expected_sha256: None,
+        signature_expires_at: None,
         release_page_url: Some(release_page_url),
     })
 }

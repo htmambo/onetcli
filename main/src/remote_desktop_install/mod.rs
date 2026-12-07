@@ -211,7 +211,12 @@ async fn run_install(
     )
     .await?;
     push_snapshot(snapshot, DownloadProgress::Finished);
-    install_provider_from_archive(&archive, &default_providers_root()?)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    crate::update::release_auth::check_expiry(package.signature_expires_at, now)
+        .map_err(anyhow::Error::msg)?;
+    install_provider_from_archive(&archive.path, &default_providers_root()?)
 }
 
 fn push_snapshot(snapshot: &Arc<Mutex<VecDeque<DownloadProgress>>>, progress: DownloadProgress) {

@@ -1,6 +1,5 @@
 use std::{collections::HashMap, sync::Arc};
 
-use futures::AsyncReadExt;
 use gpui::http_client::{AsyncBody, HttpClient, Method, Request};
 use rust_i18n::t;
 use serde::Deserialize;
@@ -44,15 +43,15 @@ pub(crate) async fn fetch_update_info(
     })?;
 
     let status = response.status();
-    let mut body = response.into_body();
-    let mut bytes = Vec::new();
-    body.read_to_end(&mut bytes).await.map_err(|err| {
-        t!(
-            "UpdateCustomApi.read_response_failed",
-            err = err.to_string()
-        )
-        .to_string()
-    })?;
+    let bytes = super::bounded::read_metadata(response.into_body())
+        .await
+        .map_err(|err| {
+            t!(
+                "UpdateCustomApi.read_response_failed",
+                err = err.to_string()
+            )
+            .to_string()
+        })?;
 
     if !status.is_success() {
         return Err(t!("UpdateCustomApi.status_error", status = status.to_string()).to_string());

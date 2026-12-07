@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=OMNIHUB_RELEASE_PUBLIC_KEYS");
     #[cfg(target_os = "windows")]
     {
         let mut res = winresource::WindowsResource::new();

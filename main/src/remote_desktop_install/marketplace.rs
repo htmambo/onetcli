@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use futures::AsyncReadExt;
 use gpui::http_client::{AsyncBody, HttpClient, Method, Request};
 use rust_i18n::t;
 use serde::Deserialize;
@@ -47,6 +46,7 @@ pub(crate) struct ProviderPackage {
     pub(crate) version: String,
     pub(crate) download_url: String,
     pub(crate) sha256: String,
+    pub(crate) signature_expires_at: Option<u64>,
 }
 
 /// 从扩展市场解析指定远程桌面插件的下载信息。
@@ -75,7 +75,7 @@ pub(crate) async fn fetch_provider_package(
         );
     }
     let sub_manifest_url = release_url(&entry.release_tag, "extension-manifest.json");
-    let sub_manifest = fetch_manifest(http_client, &sub_manifest_url).await?;
+    let sub_manifest = fetch_manifest(http_client.clone(), &sub_manifest_url).await?;
     let sub_entry = find_provider_entry(&sub_manifest, provider_id).ok_or_else(|| {
         anyhow!(
             "{}",
@@ -91,7 +91,23 @@ pub(crate) async fn fetch_provider_package(
         "{}",
         t!("RemoteDesktopInstall.marketplace_resolved_provider_release")
     );
-    select_provider_package(sub_entry, &entry.release_tag)
+    let mut package = select_provider_package(sub_entry, &entry.release_tag)?;
+    let minimum = match provider_id {
+        "rdp" => "0.1.3",
+        "vnc" => "0.2.0",
+        _ => "0.0.0",
+    };
+    package.signature_expires_at = crate::update::release_auth::authorize_release(
+        http_client,
+        &package.download_url,
+        &format!("remote-desktop/{provider_id}"),
+        &package.version,
+        minimum,
+        &package.sha256,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    Ok(package)
 }
 
 fn find_provider_entry<'a>(
@@ -142,6 +158,7 @@ fn select_provider_package(
         version: entry.version.clone(),
         download_url: release_url(release_tag, &artifact.file),
         sha256: artifact.sha256.clone(),
+        signature_expires_at: None,
     })
 }
 
@@ -191,17 +208,17 @@ async fn fetch_manifest(
             )
         );
     }
-    let mut body = response.into_body();
-    let mut bytes = Vec::new();
-    body.read_to_end(&mut bytes).await.map_err(|error| {
-        anyhow!(
-            "{}",
-            t!(
-                "RemoteDesktopInstall.read_marketplace_manifest_failed",
-                error = error.to_string()
+    let bytes = crate::update::bounded::read_metadata(response.into_body())
+        .await
+        .map_err(|error| {
+            anyhow!(
+                "{}",
+                t!(
+                    "RemoteDesktopInstall.read_marketplace_manifest_failed",
+                    error = error.to_string()
+                )
             )
-        )
-    })?;
+        })?;
     serde_json::from_slice(&bytes)
         .context(t!("RemoteDesktopInstall.parse_marketplace_manifest_failed").to_string())
 }
@@ -269,7 +286,7 @@ mod tests {
         let manifest: MarketplaceManifest = serde_json::from_str(VNC_SUB_MANIFEST).unwrap();
         let entry = find_provider_entry(&manifest, "vnc").unwrap();
 
-        let package = select_provider_package(entry, "vnc-v0.1.1").unwrap();
+        let mut package = select_provider_package(entry, "vnc-v0.1.1").unwrap();
 
         assert_eq!("0.1.1", package.version);
         assert_eq!(

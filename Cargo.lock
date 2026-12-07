@@ -4866,6 +4866,7 @@ dependencies = [
  "remote_desktop",
  "remote_desktop_view",
  "reqwest_client",
+ "ring",
  "rust-i18n",
  "semver",
  "serde",

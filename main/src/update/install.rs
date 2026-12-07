@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rust_i18n::t;
 
@@ -10,23 +9,26 @@ use super::util::UpdateInstallAction;
 
 pub(crate) fn start_install_update(download_path: PathBuf) -> Result<UpdateInstallAction, String> {
     let staging_dir = create_staging_dir()?;
-    extract_archive(&download_path, &staging_dir)?;
+    // Archive root permissions may be restored during extraction. Keep the
+    // private outer directory outside the archive's destination tree.
+    let extracted = staging_dir.path().join("payload");
+    extract_archive(&download_path, &extracted)?;
 
     #[cfg(target_os = "windows")]
     {
-        spawn_windows_helper(&staging_dir)?;
+        handoff_staging_to_helper(staging_dir, |_| spawn_windows_helper(&extracted))?;
         return Ok(UpdateInstallAction::Quit);
     }
 
     #[cfg(target_os = "macos")]
     {
-        install_macos(&staging_dir)?;
+        install_macos(&extracted)?;
         return Ok(UpdateInstallAction::Quit);
     }
 
     #[cfg(target_os = "linux")]
     {
-        install_linux(&staging_dir)?;
+        install_linux(&extracted)?;
         return Ok(UpdateInstallAction::Quit);
     }
 
@@ -65,42 +67,36 @@ pub(super) fn cleanup_stale_update_backups() {
     }
 }
 
-fn create_staging_dir() -> Result<PathBuf, String> {
-    let root = std::env::temp_dir().join("omnihub-update");
-    fs::create_dir_all(&root).map_err(|err| {
-        t!(
-            "UpdateInstall.create_update_temp_dir_failed",
-            err = err.to_string()
-        )
-        .to_string()
-    })?;
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| {
-            t!(
-                "UpdateInstall.read_system_time_failed",
-                err = err.to_string()
-            )
-            .to_string()
-        })?
-        .as_millis();
-    let staging_dir = root.join(format!("staged-{}-{now}", std::process::id()));
-    remove_dir_all_if_exists(&staging_dir).map_err(|err| {
-        t!(
-            "UpdateInstall.cleanup_staging_dir_failed",
-            err = err.to_string()
-        )
-        .to_string()
-    })?;
-    fs::create_dir_all(&staging_dir).map_err(|err| {
+fn create_staging_dir() -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("omnihub-update-stage-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().map_err(|err| {
         t!(
             "UpdateInstall.create_staging_dir_failed",
             err = err.to_string()
         )
         .to_string()
-    })?;
-    Ok(staging_dir)
+    })
+}
+
+/// Keep the private staging directory only after the helper starts successfully.
+/// Windows executes the helper from this directory after the parent exits, so
+/// deleting it here would race the replacement. Successful handoffs intentionally
+/// remain in the OS temp directory for later OS/user cleanup; startup cleanup must
+/// not remove them without knowing that the helper has exited.
+#[cfg(any(target_os = "windows", test))]
+fn handoff_staging_to_helper(
+    staging: tempfile::TempDir,
+    spawn_helper: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    spawn_helper(staging.path())?;
+    let _retained_path = staging.keep();
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -578,11 +574,90 @@ pub(super) fn set_executable_permission(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
+// Test setup and assertions must fail fast when their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::replace_target_with_backup;
+
+    #[test]
+    fn staging_directories_are_private_unique_and_removed_on_drop() {
+        let first = super::create_staging_dir().unwrap();
+        let second = super::create_staging_dir().unwrap();
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        assert_ne!(first_path, second_path);
+        assert!(!first_path.starts_with(std::env::temp_dir().join("omnihub-update")));
+        std::fs::write(first_path.join("payload"), b"verified").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&first_path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(first);
+        drop(second);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_permissions_cannot_expose_the_outer_staging_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let staging = super::create_staging_dir().unwrap();
+        let archive = staging.path().join("archive.tar.gz");
+        let file = std::fs::File::create(&archive).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, ".", std::io::empty())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        super::extract_archive(&archive, &staging.path().join("payload")).unwrap();
+        assert_eq!(
+            std::fs::metadata(staging.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+        );
+    }
+
+    #[test]
+    fn successful_helper_handoff_keeps_staging_alive() {
+        let staging = super::create_staging_dir().unwrap();
+        let path = staging.path().to_path_buf();
+        std::fs::write(path.join("payload"), b"verified").unwrap();
+        super::handoff_staging_to_helper(staging, |dir| {
+            assert_eq!(std::fs::read(dir.join("payload")).unwrap(), b"verified");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path.join("payload")).unwrap(), b"verified");
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn failed_helper_handoff_removes_staging() {
+        let staging = super::create_staging_dir().unwrap();
+        let path = staging.path().to_path_buf();
+        std::fs::write(path.join("payload"), b"verified").unwrap();
+        let result = super::handoff_staging_to_helper(staging, |_| Err("spawn failed".into()));
+        assert_eq!(result, Err("spawn failed".into()));
+        assert!(!path.exists());
+    }
 
     #[test]
     fn replace_target_with_backup_rolls_back_on_replace_error() {

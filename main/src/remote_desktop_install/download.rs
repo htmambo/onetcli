@@ -8,8 +8,12 @@ use rust_i18n::t;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-const DOWNLOAD_DIR_NAME: &str = "omnihub-rdp-provider";
 const BUFFER_SIZE: usize = 8192;
+
+pub(crate) struct DownloadedPackage {
+    pub path: PathBuf,
+    _directory: tempfile::TempDir,
+}
 
 /// 下载远程桌面插件包到临时目录并校验 SHA256，返回本地文件路径。
 pub(crate) async fn download_package(
@@ -17,28 +21,34 @@ pub(crate) async fn download_package(
     url: &str,
     expected_sha256: &str,
     mut on_progress: impl FnMut(u64, Option<u64>) + Send,
-) -> anyhow::Result<PathBuf> {
-    let download_dir = std::env::temp_dir().join(DOWNLOAD_DIR_NAME);
-    fs::create_dir_all(&download_dir).await.map_err(|error| {
-        anyhow!(
-            "{}",
-            t!(
-                "RemoteDesktopInstall.create_download_dir_failed",
-                error = error.to_string()
-            )
-        )
-    })?;
-    let download_path = download_dir.join(package_file_name(url)?);
+) -> anyhow::Result<DownloadedPackage> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("omnihub-provider-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let directory = builder.tempdir()?;
+    let download_path = directory.path().join(package_file_name(url)?);
 
     if let Err(error) = download_to_file(http_client, url, &download_path, &mut on_progress).await {
         let _ = fs::remove_file(&download_path).await;
         return Err(error);
     }
-    if let Err(error) = crate::update::download::verify_sha256(&download_path, expected_sha256) {
+    if let Err(error) = crate::update::download::verify_sha256_background(
+        download_path.clone(),
+        expected_sha256.to_string(),
+    )
+    .await
+    {
         let _ = fs::remove_file(&download_path).await;
         return Err(anyhow!(error));
     }
-    Ok(download_path)
+    Ok(DownloadedPackage {
+        path: download_path,
+        _directory: directory,
+    })
 }
 
 async fn download_to_file(
@@ -86,6 +96,9 @@ async fn download_to_file(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
 
+    if total_bytes.is_some_and(|size| size > crate::update::bounded::MAX_PACKAGE_BYTES) {
+        anyhow::bail!("provider package exceeds 2 GiB");
+    }
     let mut body = response.into_body();
     let mut file = fs::File::create(download_path).await.map_err(|error| {
         anyhow!(
@@ -110,6 +123,9 @@ async fn download_to_file(
         })?;
         if read == 0 {
             break;
+        }
+        if downloaded + read as u64 > crate::update::bounded::MAX_PACKAGE_BYTES {
+            anyhow::bail!("provider package exceeds 2 GiB");
         }
         file.write_all(&buffer[..read]).await.map_err(|error| {
             anyhow!(
@@ -168,4 +184,41 @@ fn package_file_name(url: &str) -> anyhow::Result<String> {
                 )
             )
         })
+}
+
+#[cfg(test)]
+// Test setup and assertions must fail fast if their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::update::test_support::FakeHttpClient;
+    use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn package_directory_is_private_and_removed_on_drop() {
+        let client = Arc::new(FakeHttpClient::new(vec![FakeHttpClient::response(
+            200, "payload",
+        )]));
+        let digest = format!("{:x}", Sha256::digest(b"payload"));
+        let package = download_package(
+            client,
+            "https://example.invalid/provider.zip",
+            &digest,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        let directory = package.path.parent().unwrap().to_owned();
+        assert_eq!(std::fs::read(&package.path).unwrap(), b"payload");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(package);
+        assert!(!directory.exists());
+    }
 }

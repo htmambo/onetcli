@@ -23,7 +23,9 @@ use one_core::popup_window::{PopupWindowOptions, open_popup_window};
 use rust_i18n::t;
 
 use super::UpdateDialogInfo;
-use super::download::{build_download_path, download_update_file_from_sources, verify_sha256};
+use super::download::{
+    build_download_path, download_update_file_from_sources, verify_sha256_background,
+};
 use super::install::start_install_update;
 use super::util::{UpdateInstallAction, format_bytes};
 
@@ -51,6 +53,7 @@ struct UpdateDialogView {
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
     downloaded_path: Option<PathBuf>,
+    download_directory: Option<Arc<tempfile::TempDir>>,
     status_message: String,
     error_message: Option<String>,
     expected_sha256: Option<String>,
@@ -75,6 +78,7 @@ impl UpdateDialogView {
             downloaded_bytes: 0,
             total_bytes: None,
             downloaded_path: None,
+            download_directory: None,
             status_message: t!("Update.ready").to_string(),
             error_message: None,
             expected_sha256,
@@ -117,16 +121,18 @@ impl UpdateDialogView {
             return;
         };
 
-        let download_path = match build_download_path(&self.info.latest_version, &download_url) {
-            Ok(path) => path,
-            Err(err) => {
-                self.error_message = Some(err);
-                self.status_message = t!("Update.download_failed").to_string();
-                cx.notify();
-                return;
-            }
-        };
+        let (download_path, download_directory) =
+            match build_download_path(&self.info.latest_version, &download_url) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.error_message = Some(err);
+                    self.status_message = t!("Update.download_failed").to_string();
+                    cx.notify();
+                    return;
+                }
+            };
 
+        self.download_directory = Some(Arc::new(download_directory));
         self.downloading = true;
         self.completed = false;
         self.progress = 0.0;
@@ -191,7 +197,9 @@ impl UpdateDialogView {
                 Ok(()) => {
                     // SHA256 完整性校验
                     if let Some(expected) = &expected_sha256 {
-                        if let Err(err) = verify_sha256(&download_path, expected) {
+                        if let Err(err) =
+                            verify_sha256_background(download_path.clone(), expected.clone()).await
+                        {
                             let _ = std::fs::remove_file(&download_path);
                             let _ = this.update(cx, |view, cx| {
                                 view.downloading = false;
@@ -249,8 +257,17 @@ impl UpdateDialogView {
         self.status_message = t!("Update.applying").to_string();
         cx.notify();
 
-        cx.spawn(
-            async move |this, cx| match start_install_update(download_path) {
+        let directory = self.download_directory.clone();
+        let signature_expires_at = self.info.signature_expires_at;
+        cx.spawn(async move |this, cx| {
+            match smol::unblock(move || {
+                let _directory = directory;
+                install_authorized_update(signature_expires_at, || {
+                    start_install_update(download_path)
+                })
+            })
+            .await
+            {
                 Ok(UpdateInstallAction::Quit) => {
                     let _ = cx.update(|cx| {
                         cx.quit();
@@ -271,8 +288,8 @@ impl UpdateDialogView {
                         cx.notify();
                     });
                 }
-            },
-        )
+            }
+        })
         .detach();
     }
 
@@ -305,6 +322,20 @@ impl UpdateDialogView {
             _ => format_bytes(self.downloaded_bytes),
         }
     }
+}
+
+// Called inside the blocking worker: queueing or suspension must not extend a
+// release's validity. Check the clock immediately before beginning installation.
+fn install_authorized_update(
+    signature_expires_at: Option<u64>,
+    install: impl FnOnce() -> Result<UpdateInstallAction, String>,
+) -> Result<UpdateInstallAction, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_secs();
+    super::release_auth::check_expiry(signature_expires_at, now)?;
+    install()
 }
 
 fn sync_download_progress(
@@ -468,5 +499,35 @@ impl Render for UpdateDialogView {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod install_authorization_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn expired_authorization_prevents_install_callback() {
+        let called = Cell::new(false);
+        let result = install_authorized_update(Some(0), || {
+            called.set(true);
+            Ok(UpdateInstallAction::Noop)
+        });
+        assert!(result.is_err());
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn valid_authorization_reaches_install_and_preserves_errors() {
+        for expiry in [None, Some(u64::MAX)] {
+            let called = Cell::new(false);
+            let result = install_authorized_update(expiry, || {
+                called.set(true);
+                Err("installation failed".into())
+            });
+            assert!(matches!(result, Err(error) if error == "installation failed"));
+            assert!(called.get());
+        }
     }
 }
