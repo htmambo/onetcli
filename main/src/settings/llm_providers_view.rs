@@ -10,20 +10,27 @@ use gpui_component::{
     dialog::DialogButtonProps,
     h_flex, v_flex,
 };
-use one_core::llm::{
-    notify_provider_configs_changed, storage::ProviderRepository, types::ProviderConfig,
-};
+use one_core::llm::{notify_provider_configs_changed, types::ProviderConfig};
 use one_core::popup_window::{PopupWindowOptions, open_popup_window, request_popup_window_close};
-use one_core::storage::{GlobalStorageState, StorageManager, traits::Repository};
+use one_core::storage::{GlobalStorageState, StorageManager};
 use rust_i18n::t;
 
 use super::provider_form_dialog::ProviderForm;
+
+#[path = "provider_operations.rs"]
+mod provider_operations;
+#[path = "provider_requests.rs"]
+mod provider_requests;
+use provider_operations::ProviderAction;
+use provider_requests::ProviderRequests;
 
 pub struct LlmProvidersView {
     focus_handle: FocusHandle,
     storage_manager: StorageManager,
     providers: Vec<ProviderConfig>,
     loading: bool,
+    requests: ProviderRequests,
+    error_message: Option<String>,
 }
 
 impl LlmProvidersView {
@@ -37,6 +44,8 @@ impl LlmProvidersView {
             storage_manager,
             providers: vec![],
             loading: false,
+            requests: ProviderRequests::default(),
+            error_message: None,
         };
         cx.spawn(async move |entity: WeakEntity<Self>, cx: &mut AsyncApp| {
             let _ = entity.update(cx, |this, cx| {
@@ -50,19 +59,50 @@ impl LlmProvidersView {
 
     fn load_providers(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
-        let repo = self
-            .storage_manager
-            .get::<ProviderRepository>()
-            .expect("ProviderRepository not found");
-
-        match repo.list() {
-            Ok(providers) => self.providers = providers,
-            Err(e) => {
-                tracing::error!("Failed to load providers: {}", e);
-            }
-        }
-        self.loading = false;
         cx.notify();
+        if self.requests.busy() {
+            return;
+        }
+        let revision = self.requests.start_load();
+        let storage = self.storage_manager.clone();
+        cx.spawn(async move |entity, cx| {
+            let result = provider_operations::load(storage).await;
+            let _ = entity.update(cx, |this, cx| {
+                if !this.requests.accepts(revision) {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok(providers) => this.providers = providers,
+                    Err(error) => this.error_message = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_mutation(&mut self, action: ProviderAction, cx: &mut Context<Self>) {
+        let Some(permit) = self.requests.start_write() else {
+            return;
+        };
+        self.loading = true;
+        self.error_message = None;
+        cx.notify();
+        let storage = self.storage_manager.clone();
+        cx.spawn(async move |entity, cx| {
+            let result = provider_operations::mutate(storage, action, permit).await;
+            if result.is_ok() {
+                cx.update(notify_provider_configs_changed);
+            }
+            let _ = entity.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.error_message = Some(error.to_string());
+                }
+                this.load_providers(cx);
+            });
+        })
+        .detach();
     }
 
     fn add_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -83,6 +123,7 @@ impl LlmProvidersView {
         let is_update = provider.is_some();
         let storage_manager = self.storage_manager.clone();
         let view = cx.entity().clone();
+        let requests = self.requests.clone();
 
         open_popup_window(
             window,
@@ -93,34 +134,16 @@ impl LlmProvidersView {
             })
             .size(560.0, 560.0),
             move |window, cx| {
-                cx.new(|cx| ProviderEditorView::new(provider, storage_manager, view, window, cx))
+                cx.new(|cx| {
+                    ProviderEditorView::new(provider, storage_manager, view, requests, window, cx)
+                })
             },
             cx,
         );
     }
 
     fn delete_provider(&mut self, provider_id: i64, cx: &mut Context<Self>) {
-        let repo = self
-            .storage_manager
-            .get::<ProviderRepository>()
-            .expect("ProviderRepository not found");
-
-        match repo.delete_with_pending_cloud_deletion(provider_id) {
-            Ok(cloud_id_to_purge) => {
-                if let Some(cloud_id) = cloud_id_to_purge.as_deref() {
-                    tracing::info!(
-                        "{}",
-                        t!(
-                            "LlmProviders.pending_deletion_registered",
-                            cloud_id = cloud_id
-                        )
-                    );
-                }
-                notify_provider_configs_changed(cx);
-                self.load_providers(cx);
-            }
-            Err(e) => tracing::error!("Failed to delete provider: {}", e),
-        }
+        self.start_mutation(ProviderAction::Delete(provider_id), cx);
     }
 
     fn confirm_delete_provider(
@@ -151,7 +174,7 @@ impl LlmProvidersView {
                         .cancel_text(t!("Common.cancel")),
                 )
                 .on_ok(move |_, _, cx| {
-                    _ = view_clone.update(cx, |view, cx| {
+                    view_clone.update(cx, |view, cx| {
                         view.delete_provider(provider_id, cx);
                     });
                     true
@@ -160,55 +183,17 @@ impl LlmProvidersView {
     }
 
     fn toggle_default(&mut self, provider: &ProviderConfig, cx: &mut Context<Self>) {
-        let repo = self
-            .storage_manager
-            .get::<ProviderRepository>()
-            .expect("ProviderRepository not found");
-
-        let new_default = !provider.is_default;
-
-        // 取消所有其他 provider 的默认标记
-        if new_default {
-            if let Ok(existing) = repo.list() {
-                for mut item in existing {
-                    if item.id != provider.id && item.is_default {
-                        item.is_default = false;
-                        if let Err(e) = repo.update(&item) {
-                            tracing::error!("Failed to unset default provider: {}", e);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut updated = provider.clone();
-        updated.is_default = new_default;
-
-        match repo.update(&updated) {
-            Ok(_) => {
-                notify_provider_configs_changed(cx);
-                self.load_providers(cx);
-            }
-            Err(e) => tracing::error!("Failed to toggle default provider: {}", e),
-        }
+        self.start_mutation(
+            ProviderAction::SetDefault(provider.id, !provider.is_default),
+            cx,
+        );
     }
 
     fn toggle_provider(&mut self, provider: &ProviderConfig, cx: &mut Context<Self>) {
-        let mut updated = provider.clone();
-        updated.enabled = !updated.enabled;
-
-        let repo = self
-            .storage_manager
-            .get::<ProviderRepository>()
-            .expect("ProviderRepository not found");
-
-        match repo.update(&updated) {
-            Ok(_) => {
-                notify_provider_configs_changed(cx);
-                self.load_providers(cx);
-            }
-            Err(e) => tracing::error!("Failed to toggle provider: {}", e),
-        }
+        self.start_mutation(
+            ProviderAction::SetEnabled(provider.id, !provider.enabled),
+            cx,
+        );
     }
 }
 
@@ -251,11 +236,20 @@ impl Render for LlmProvidersView {
                         Button::new("add-provider")
                             .with_variant(ButtonVariant::Primary)
                             .label(t!("LlmProviders.add_provider"))
+                            .disabled(self.loading || self.requests.busy())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.add_provider(window, cx);
                             })),
                     ),
             )
+            .when_some(self.error_message.clone(), |this, message| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(app_style::danger())
+                        .child(message),
+                )
+            })
             .child(if self.loading {
                 div()
                     .flex_1()
@@ -464,6 +458,7 @@ impl LlmProvidersView {
                     } else {
                         t!("LlmProviders.action_set_default")
                     })
+                    .disabled(self.requests.busy())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.toggle_default(&default_clone, cx);
                     })),
@@ -476,6 +471,7 @@ impl LlmProvidersView {
                     } else {
                         t!("LlmProviders.action_enable")
                     })
+                    .disabled(self.requests.busy())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.toggle_provider(&toggle_clone, cx);
                     })),
@@ -484,6 +480,7 @@ impl LlmProvidersView {
                 Button::new(SharedString::from(format!("edit-{}", provider_id)))
                     .with_variant(ButtonVariant::Secondary)
                     .label(t!("LlmProviders.action_edit"))
+                    .disabled(self.requests.busy())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.edit_provider(provider_id, window, cx);
                     })),
@@ -492,6 +489,7 @@ impl LlmProvidersView {
                 Button::new(SharedString::from(format!("delete-{}", provider_id)))
                     .danger()
                     .label(t!("LlmProviders.action_delete"))
+                    .disabled(self.requests.busy())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.confirm_delete_provider(
                             provider_id,
@@ -519,6 +517,7 @@ struct ProviderEditorView {
     storage_manager: StorageManager,
     view: WeakEntity<LlmProvidersView>,
     is_saving: bool,
+    requests: ProviderRequests,
     error_message: Option<String>,
 }
 
@@ -527,6 +526,7 @@ impl ProviderEditorView {
         provider: Option<ProviderConfig>,
         storage_manager: StorageManager,
         view: Entity<LlmProvidersView>,
+        requests: ProviderRequests,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -540,70 +540,64 @@ impl ProviderEditorView {
             storage_manager,
             view: view.downgrade(),
             is_saving: false,
+            requests,
             error_message: None,
         }
     }
 
     fn on_cancel(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        window.remove_window();
+        if !self.is_saving {
+            window.remove_window();
+        }
     }
 
     fn on_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut config) = self.form.update(
-            cx,
-            |form: &mut ProviderForm, cx: &mut Context<ProviderForm>| form.get_config(cx),
-        ) else {
+        if self.is_saving || self.requests.busy() {
+            return;
+        }
+        let Some(config) = self.form.update(cx, |form, cx| form.get_config(cx)) else {
             self.error_message = Some(t!("LlmProviders.required_notice").to_string());
             cx.notify();
             return;
         };
-
+        let Some(permit) = self.requests.start_write() else {
+            return;
+        };
         self.is_saving = true;
         self.error_message = None;
         cx.notify();
-
-        let repo = self
-            .storage_manager
-            .get::<ProviderRepository>()
-            .expect("ProviderRepository not found");
-
-        if config.is_default {
-            if let Ok(existing) = repo.list() {
-                for mut item in existing {
-                    if item.id != config.id && item.is_default {
-                        item.is_default = false;
-                        if let Err(e) = repo.update(&item) {
-                            tracing::error!("Failed to unset default provider: {}", e);
+        let storage = self.storage_manager.clone();
+        let action = ProviderAction::Save(Box::new(config), self.is_update);
+        let parent = self.view.clone();
+        let popup = window.window_handle();
+        let _ = parent.update(cx, |view, cx| {
+            view.loading = true;
+            cx.notify();
+        });
+        cx.spawn(async move |editor, cx| {
+            let result = provider_operations::mutate(storage, action, permit).await;
+            if result.is_ok() {
+                cx.update(notify_provider_configs_changed);
+            }
+            let _ = parent.update(cx, |view, cx| view.load_providers(cx));
+            let should_close = editor
+                .update(cx, |this, cx| {
+                    this.is_saving = false;
+                    match result {
+                        Ok(()) => true,
+                        Err(error) => {
+                            this.error_message = Some(error.to_string());
+                            cx.notify();
+                            false
                         }
                     }
-                }
+                })
+                .unwrap_or(false);
+            if should_close {
+                let _ = popup.update(cx, |_, window, cx| request_popup_window_close(window, cx));
             }
-        }
-
-        let result = if self.is_update {
-            repo.update(&config)
-        } else {
-            repo.insert(&mut config).map(|_| ())
-        };
-
-        self.is_saving = false;
-
-        match result {
-            Ok(_) => {
-                // 通知已打开的 AI 面板（含终端侧栏）重新加载供应商配置
-                notify_provider_configs_changed(cx);
-                if let Some(view) = self.view.upgrade() {
-                    let _ = view.update(cx, |view, cx| {
-                        view.load_providers(cx);
-                    });
-                }
-                request_popup_window_close(window, cx);
-            }
-            Err(e) => {
-                tracing::error!("Failed to save provider: {}", e);
-                cx.notify();
-            }
-        }
+        })
+        .detach();
     }
 }
 

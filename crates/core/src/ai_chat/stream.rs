@@ -3,6 +3,7 @@
 //! 将 provider 查找、request 构建、stream 启动、chunk 处理全部抽取为共享逻辑。
 //! 两个面板都可以使用此处理器来处理流式 AI 响应。
 
+use super::services::repository_io;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -23,19 +24,15 @@ use crate::storage::traits::Repository;
 /// 流式响应事件
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
-    /// 内容增量（带完整累积内容）
+    /// 分批内容增量
     ContentDelta {
         /// 增量内容
         delta: String,
-        /// 累积的完整内容
-        full_content: String,
     },
-    /// 思考内容增量（带完整累积内容）
+    /// 分批思考内容增量
     ReasoningDelta {
         /// 增量内容
         delta: String,
-        /// 累积的完整思考内容
-        full_reasoning: String,
     },
     /// 完成
     Completed {
@@ -202,14 +199,15 @@ impl ChatStreamProcessor {
         cancel_token: CancellationToken,
     ) -> Result<(), StreamError> {
         // 获取 provider 配置
-        let config = {
+        let config = repository_io(move || {
             let repo = storage
                 .get::<ProviderRepository>()
                 .ok_or(StreamError::ProviderNotFound)?;
             repo.get(provider_id)
                 .map_err(|e| StreamError::StorageError(e.to_string()))?
-                .ok_or(StreamError::ProviderNotFound)?
-        };
+                .ok_or(StreamError::ProviderNotFound)
+        })
+        .await?;
 
         let model = selected_model.unwrap_or_else(|| config.model.clone());
         let mut provider_config = config.clone();
@@ -237,7 +235,6 @@ impl ChatStreamProcessor {
 
         let mut full_content = String::new();
         let mut pending_delta = String::new();
-        let mut full_reasoning = String::new();
         let mut pending_reasoning = String::new();
         let mut last_emit = Instant::now();
         let throttle_duration = Duration::from_millis(50);
@@ -253,7 +250,6 @@ impl ChatStreamProcessor {
                         Some(Ok(response)) => {
                             let parts = extract_stream_text_parts(&response);
                             if let Some(reasoning) = parts.reasoning {
-                                full_reasoning.push_str(reasoning);
                                 pending_reasoning.push_str(reasoning);
                             }
                             if let Some(content) = parts.content {
@@ -265,9 +261,7 @@ impl ChatStreamProcessor {
                                 Self::send_pending_updates(
                                     &tx,
                                     &mut pending_delta,
-                                    &full_content,
                                     &mut pending_reasoning,
-                                    &full_reasoning,
                                 ).await;
                                 last_emit = Instant::now();
                             }
@@ -280,9 +274,7 @@ impl ChatStreamProcessor {
                                 Self::send_pending_updates(
                                     &tx,
                                     &mut pending_delta,
-                                    &full_content,
                                     &mut pending_reasoning,
-                                    &full_reasoning,
                                 ).await;
                                 let _ = tx.send(StreamEvent::Completed { full_content }).await;
                                 break;
@@ -298,9 +290,7 @@ impl ChatStreamProcessor {
                             Self::send_pending_updates(
                                 &tx,
                                 &mut pending_delta,
-                                &full_content,
                                 &mut pending_reasoning,
-                                &full_reasoning,
                             ).await;
                             let _ = tx.send(StreamEvent::Completed { full_content }).await;
                             break;
@@ -316,28 +306,46 @@ impl ChatStreamProcessor {
     async fn send_pending_updates(
         tx: &mpsc::Sender<StreamEvent>,
         pending_content: &mut String,
-        full_content: &str,
         pending_reasoning: &mut String,
-        full_reasoning: &str,
     ) {
         if !pending_reasoning.is_empty() {
             let delta = std::mem::take(pending_reasoning);
-            let _ = tx
-                .send(StreamEvent::ReasoningDelta {
-                    delta,
-                    full_reasoning: full_reasoning.to_string(),
-                })
-                .await;
+            let _ = tx.send(StreamEvent::ReasoningDelta { delta }).await;
         }
 
         if !pending_content.is_empty() {
             let delta = std::mem::take(pending_content);
-            let _ = tx
-                .send(StreamEvent::ContentDelta {
-                    delta,
-                    full_content: full_content.to_string(),
-                })
-                .await;
+            let _ = tx.send(StreamEvent::ContentDelta { delta }).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_deltas_reconstruct_content_without_replaying_prefixes() {
+        smol::block_on(async {
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut content = String::from("你好");
+            let mut reasoning = String::from("think");
+            ChatStreamProcessor::send_pending_updates(&tx, &mut content, &mut reasoning).await;
+            assert!(content.is_empty() && reasoning.is_empty());
+            content.push_str(" world");
+            ChatStreamProcessor::send_pending_updates(&tx, &mut content, &mut reasoning).await;
+            drop(tx);
+            let mut body = String::new();
+            let mut thought = String::new();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    StreamEvent::ContentDelta { delta } => body.push_str(&delta),
+                    StreamEvent::ReasoningDelta { delta } => thought.push_str(&delta),
+                    _ => panic!("unexpected stream event"),
+                }
+            }
+            assert_eq!(body, "你好 world");
+            assert_eq!(thought, "think");
+        });
     }
 }

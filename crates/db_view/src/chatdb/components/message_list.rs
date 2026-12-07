@@ -83,7 +83,7 @@ impl SqlBlockCacheExt for ChatMessageUI {
         }
 
         // 重新解析并缓存
-        let blocks = parse_sql_code_blocks(&self.content, highlight_theme);
+        let blocks = parse_sql_code_blocks(self.content(), highlight_theme);
         self.extension.cached_sql_blocks = Some(Arc::new((hash, blocks.clone())));
         blocks
     }
@@ -244,7 +244,7 @@ impl MessageListRenderer {
         use gpui::SharedString;
         use gpui_component::text::TextView;
 
-        if msg.is_streaming && msg.content.is_empty() {
+        if msg.is_streaming && msg.content().is_empty() {
             return one_core::ChatMessageRenderer::render_thinking(cx);
         }
 
@@ -254,7 +254,7 @@ impl MessageListRenderer {
                 div().w_full().p_3().child(
                     TextView::markdown(
                         SharedString::from(format!("ai-sql-msg-{}", msg.id)),
-                        msg.content.clone(),
+                        msg.content().clone(),
                     )
                     .selectable(true),
                 ),

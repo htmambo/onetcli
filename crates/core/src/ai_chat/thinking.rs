@@ -102,9 +102,9 @@ pub struct ThinkingPanel {
 }
 
 impl ThinkingPanel {
-    pub fn new(content: impl Into<String>) -> Self {
+    pub fn new(content: impl Into<SharedString>) -> Self {
         Self {
-            content: SharedString::from(content.into()),
+            content: content.into(),
             state_key: SharedString::from(format!("thinking-{}", uuid_like())),
         }
     }
@@ -228,6 +228,8 @@ impl IntoElement for ThinkingPanel {
 }
 
 #[cfg(test)]
+// Test setup and assertions intentionally fail fast when an invariant is broken.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

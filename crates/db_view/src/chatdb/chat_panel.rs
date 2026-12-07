@@ -900,7 +900,7 @@ impl ChatPanel {
                                     .find(|m| m.id == assistant_msg_id)
                                 {
                                     msg.is_streaming = false;
-                                    msg.content = error_msg;
+                                    msg.set_content(error_msg);
                                 }
                                 content.is_loading = false;
                                 cx.notify();
@@ -1033,7 +1033,7 @@ impl ChatPanel {
                                             msg.variant = MessageVariant::Text;
                                             msg.is_streaming = true;
                                         }
-                                        msg.content = content_clone;
+                                        msg.set_content(content_clone);
                                     }
                                     panel.scroll_to_bottom_and_mark();
                                     cx.notify();
@@ -1080,7 +1080,7 @@ impl ChatPanel {
                                             {
                                                 msg.is_streaming = false;
                                                 msg.variant = MessageVariant::Text;
-                                                msg.content = final_content.clone();
+                                                msg.set_content(final_content.clone());
                                             }
                                             content.chat_history.push(Message::text(
                                                 Role::Assistant,
@@ -1123,11 +1123,13 @@ impl ChatPanel {
                                             {
                                                 msg.is_streaming = false;
                                                 msg.variant = MessageVariant::Text;
-                                                msg.content = t!(
-                                                    "ChatPanel.error_message",
-                                                    message = message
-                                                )
-                                                .to_string();
+                                                msg.set_content(
+                                                    t!(
+                                                        "ChatPanel.error_message",
+                                                        message = message
+                                                    )
+                                                    .to_string(),
+                                                );
                                             }
                                             content.is_loading = false;
                                             content.cancel_token = None;
@@ -1154,8 +1156,9 @@ impl ChatPanel {
                                             {
                                                 msg.is_streaming = false;
                                                 msg.variant = MessageVariant::Text;
-                                                msg.content =
-                                                    t!("ChatPanel.action_cancelled").to_string();
+                                                msg.set_content(
+                                                    t!("ChatPanel.action_cancelled").to_string(),
+                                                );
                                             }
                                             content.is_loading = false;
                                             content.cancel_token = None;
@@ -1256,9 +1259,10 @@ impl ChatPanel {
                                             content.collapse_old_sql_results(3, cx);
                                         }
                                         Err(e) => {
-                                            msg.content =
+                                            msg.set_content(
                                                 t!("ChatPanel.execution_error", error = e)
-                                                    .to_string();
+                                                    .to_string(),
+                                            );
                                             msg.variant = MessageVariant::Text;
                                             msg.is_streaming = false;
                                         }
@@ -1855,7 +1859,7 @@ impl ChatPanel {
                 .child(
                     TextView::markdown(
                         SharedString::from(format!("user-msg-{}", msg.id)),
-                        msg.content.clone(),
+                        msg.content().clone(),
                     )
                     .selectable(true),
                 )
@@ -1882,7 +1886,7 @@ impl ChatPanel {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(msg.content.clone()),
+                            .child(msg.content().clone()),
                     )
                     .into_any_element()
             }
@@ -1989,7 +1993,7 @@ impl ChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if msg.is_streaming && msg.content.is_empty() && msg.reasoning_content.is_empty() {
+        if msg.is_streaming && msg.content().is_empty() && msg.reasoning_content.is_empty() {
             return div()
                 .w_full()
                 .py_2()
@@ -2012,12 +2016,12 @@ impl ChatPanel {
             .w_full()
             .gap_2()
             .when_some(reasoning_block, |this, block| this.child(block))
-            .when(!msg.content.is_empty(), |this| {
+            .when(!msg.content().is_empty(), |this| {
                 this.child(
                     div().w_full().p_3().child(
                         TextView::markdown(
                             SharedString::from(format!("ai-sql-msg-{}", msg.id)),
-                            msg.content.clone(),
+                            msg.content().clone(),
                         )
                         .selectable(true)
                         .code_block_actions({

@@ -456,9 +456,32 @@ impl MessageRepository {
         })
     }
 
-    /// 按会话分页读取消息（按时间升序）。
-    ///
-    /// `offset`/`limit` 会下推到 SQL，避免把整个会话读进内存再切片。
+    /// Read an earlier page using the stable (created_at, id) cursor.
+    /// Results are chronological; concurrent newer inserts cannot shift this page.
+    pub fn list_before(
+        &self,
+        session_id: i64,
+        before: Option<(i64, i64)>,
+        limit: i32,
+    ) -> Result<Vec<ChatMessage>> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let limit = limit.min(500);
+        self.conn.with_connection(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, session_id, role, content, created_at, tool_call_id, tool_calls_json FROM chat_messages
+                 WHERE session_id = ?1 AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
+                 ORDER BY created_at DESC, id DESC LIMIT ?4"
+            )?;
+            let mut rows = statement.query_map(params![session_id, before.map(|p| p.0), before.map(|p| p.1), limit], ChatMessage::from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.reverse();
+            Ok(rows)
+        })
+    }
+
+    /// 按会话分页读取消息（按时间升序），LIMIT/OFFSET 下推到 SQL。
     pub fn list_by_session_paged(
         &self,
         session_id: i64,
@@ -546,6 +569,8 @@ impl MessageRepository {
 }
 
 #[cfg(test)]
+// Test setup and assertions must fail fast if their prerequisites are violated.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{ChatMessage, ChatSession, MessageRepository, SessionRepository};
     use crate::storage::StorageManager;
@@ -560,6 +585,49 @@ mod tests {
         storage.register(SessionRepository::new(storage.connection()));
         storage.register(MessageRepository::new(storage.connection()));
         storage
+    }
+
+    #[test]
+    fn list_before_pages_tied_timestamps_without_duplicate_or_omitted_messages() {
+        let storage = temp_storage();
+        let sessions = storage.get::<SessionRepository>().unwrap();
+        let messages = storage.get::<MessageRepository>().unwrap();
+        let sid = sessions
+            .insert(&mut ChatSession::new("paging".into(), "provider".into()))
+            .unwrap();
+        for i in 0..205 {
+            messages
+                .insert(&mut ChatMessage::user(sid, i.to_string()))
+                .unwrap();
+        }
+        storage
+            .connection()
+            .with_connection(|conn| {
+                conn.execute(
+                    "UPDATE chat_messages SET created_at = 7 WHERE session_id = ?1",
+                    [sid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let latest = messages.list_before(sid, None, 100).unwrap();
+        assert_eq!(latest.len(), 100);
+        assert_eq!(latest.first().unwrap().content, "105");
+        assert_eq!(latest.last().unwrap().content, "204");
+        let first = &latest[0];
+        let previous = messages
+            .list_before(sid, Some((first.created_at, first.id)), 100)
+            .unwrap();
+        assert_eq!(previous.len(), 100);
+        assert_eq!(previous.first().unwrap().content, "5");
+        assert_eq!(previous.last().unwrap().content, "104");
+        let first = &previous[0];
+        let oldest = messages
+            .list_before(sid, Some((first.created_at, first.id)), 100)
+            .unwrap();
+        assert_eq!(oldest.len(), 5);
+        assert_eq!(oldest[0].content, "0");
+        assert!(messages.list_before(sid, None, 0).unwrap().is_empty());
     }
 
     /// 会话历史下推 LIMIT：只返回最近 N 条，且仍按时间升序

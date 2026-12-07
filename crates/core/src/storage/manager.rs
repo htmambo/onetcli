@@ -95,7 +95,11 @@ pub fn now() -> i64 {
 }
 
 pub fn init(cx: &mut App) {
-    let global_storage_state = match StorageManager::new() {
+    let initialized = StorageManager::new().and_then(|mut manager| {
+        manager.conn.reserve_foreground()?;
+        Ok(manager)
+    });
+    let global_storage_state = match initialized {
         Ok(manager) => GlobalStorageState { storage: manager },
         Err(err) => {
             error!("Failed to initialize storage manager: {}", err);

@@ -10,6 +10,78 @@ use crate::storage::StorageManager;
 use crate::storage::traits::Repository;
 use rust_i18n::t;
 
+pub(crate) async fn repository_io<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    smol::unblock(work).await
+}
+
+#[derive(Default)]
+pub(crate) struct SendPreparationState {
+    pending: bool,
+    cancelled: bool,
+    completion_pending: bool,
+    completion_error: Option<String>,
+}
+impl SendPreparationState {
+    pub fn begin_completion(&mut self, loads: &HistoryLoadState, generation: u64) -> bool {
+        if !loads.accepts(generation) || self.is_pending() {
+            return false;
+        }
+        // Navigation invalidates display ownership, but cannot cancel this write.
+        self.completion_pending = true;
+        true
+    }
+    pub fn finish_completion(&mut self, error: Option<String>) {
+        self.completion_pending = false;
+        if let Some(error) = error {
+            self.completion_error = Some(error);
+        }
+    }
+    pub fn completion_error(&self) -> Option<&str> {
+        self.completion_error.as_deref()
+    }
+    pub fn dismiss_completion_error(&mut self) {
+        self.completion_error = None;
+    }
+
+    pub fn begin(&mut self) -> bool {
+        if self.is_pending() {
+            return false;
+        }
+        self.pending = true;
+        self.cancelled = false;
+        true
+    }
+    pub fn is_pending(&self) -> bool {
+        self.pending || self.completion_pending
+    }
+    pub fn cancel(&mut self) -> bool {
+        self.cancelled = self.pending;
+        self.pending
+    }
+    pub fn finish(&mut self) -> bool {
+        self.pending = false;
+        std::mem::take(&mut self.cancelled)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryLoadState {
+    generation: u64,
+}
+
+impl HistoryLoadState {
+    pub fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub fn accepts(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+}
+
 // ============================================================================
 // 错误类型
 // ============================================================================
@@ -23,6 +95,19 @@ pub enum SessionError {
     SessionNotFound,
     /// 存储错误
     StorageError(String),
+}
+
+/// Log before touching the UI entity, which may have navigated or been dropped.
+pub(crate) fn completion_save_error(result: Result<i64, SessionError>) -> Option<String> {
+    result.err().map(|error| {
+        let category = match &error {
+            SessionError::RepositoryNotAvailable => "repository_unavailable",
+            SessionError::SessionNotFound => "session_missing",
+            SessionError::StorageError(_) => "storage_error",
+        };
+        tracing::warn!(category, "AI assistant message persistence failed");
+        error.to_string()
+    })
 }
 
 impl std::fmt::Display for SessionError {
@@ -234,11 +319,15 @@ pub async fn generate_ai_session_title(
 ) -> Option<String> {
     let provider_id: i64 = provider_id_str.parse().ok()?;
 
-    let config = storage_manager
-        .get::<ProviderRepository>()?
-        .get(provider_id)
-        .ok()
-        .flatten()?;
+    let storage = storage_manager.clone();
+    let config = repository_io(move || {
+        storage
+            .get::<ProviderRepository>()?
+            .get(provider_id)
+            .ok()
+            .flatten()
+    })
+    .await?;
 
     let provider = global_provider_state
         .manager()
@@ -342,6 +431,24 @@ pub fn extract_session_name(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_io_runs_off_caller_thread() {
+        let caller = std::thread::current().id();
+        let worker = smol::block_on(repository_io(|| std::thread::current().id()));
+        assert_ne!(caller, worker);
+    }
+
+    #[test]
+    fn late_history_result_is_rejected_after_navigation() {
+        let mut loads = HistoryLoadState::default();
+        let first = loads.begin();
+        let second = loads.begin();
+        assert!(!loads.accepts(first));
+        assert!(loads.accepts(second));
+        loads.begin();
+        assert!(!loads.accepts(second));
+    }
 
     #[test]
     fn test_extract_session_name_short() {

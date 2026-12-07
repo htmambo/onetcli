@@ -211,6 +211,10 @@ CertificateManager:
     zh-HK: 未設定私鑰
 
 AiChat:
+  load_older_messages:
+    en: "Load earlier messages"
+    zh-CN: "加载更早消息"
+    zh-HK: "載入更早訊息"
   title:
     en: "AI Assistant"
     zh-CN: "AI 助手"

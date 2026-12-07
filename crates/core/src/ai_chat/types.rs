@@ -117,7 +117,7 @@ pub struct ChatMessageUIGeneric<E: MessageExtension = NoExtension> {
     /// 消息角色
     pub role: ChatRole,
     /// 消息内容
-    pub content: String,
+    content: String,
     /// 模型思考/推理内容
     pub reasoning_content: String,
     /// 消息变体
@@ -130,6 +130,8 @@ pub struct ChatMessageUIGeneric<E: MessageExtension = NoExtension> {
     pub is_reasoning_expanded: bool,
     /// 内容缓存（用于避免重复解析）
     cached_content_hash: Option<u64>,
+    render_identity: Uuid,
+    content_revision: u64,
     /// 扩展数据
     pub extension: E,
 }
@@ -150,6 +152,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: true,
             is_reasoning_expanded: false,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -166,6 +170,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: true,
             is_reasoning_expanded: false,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -182,6 +188,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: true,
             is_reasoning_expanded: false,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -201,6 +209,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: !is_done,
             is_reasoning_expanded: false,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -231,6 +241,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: false,
             is_reasoning_expanded: false,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -247,6 +259,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: true,
             is_reasoning_expanded: true,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -263,6 +277,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: true,
             is_reasoning_expanded: false,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -299,6 +315,8 @@ impl<E: MessageExtension + Default> ChatMessageUIGeneric<E> {
             is_expanded: true,
             is_reasoning_expanded: false,
             cached_content_hash: None,
+            render_identity: Uuid::new_v4(),
+            content_revision: 0,
             extension: E::default(),
         }
     }
@@ -325,8 +343,7 @@ impl<E: MessageExtension> ChatMessageUIGeneric<E> {
 
     /// 设置内容
     pub fn with_content(mut self, content: impl Into<String>) -> Self {
-        self.content = content.into();
-        self.cached_content_hash = None;
+        self.set_content(content.into());
         self
     }
 
@@ -334,6 +351,27 @@ impl<E: MessageExtension> ChatMessageUIGeneric<E> {
     pub fn with_reasoning_content(mut self, content: impl Into<String>) -> Self {
         self.reasoning_content = content.into();
         self
+    }
+
+    pub fn content(&self) -> &String {
+        &self.content
+    }
+
+    /// Rendering uses a stable identity/version instead of hashing the entire reply each frame.
+    pub(crate) fn render_cache_key(&self) -> (Uuid, u64) {
+        (self.render_identity, self.content_revision)
+    }
+
+    pub fn set_content(&mut self, content: String) {
+        self.content = content;
+        self.clear_cache();
+    }
+
+    pub fn append_content(&mut self, delta: &str) {
+        if !delta.is_empty() {
+            self.content.push_str(delta);
+            self.clear_cache();
+        }
     }
 
     /// 计算内容哈希
@@ -364,6 +402,8 @@ impl<E: MessageExtension> ChatMessageUIGeneric<E> {
 
     /// 清除缓存
     pub fn clear_cache(&mut self) {
+        static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.content_revision = NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.cached_content_hash = None;
         self.extension.clear_cache();
     }

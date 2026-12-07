@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 use crate::ai_chat::components::ModelSettings;
 use crate::ai_chat::panel::CodeBlockActionRegistry;
-use crate::ai_chat::services::{SessionConnectionInfo, SessionService, extract_session_name};
+use crate::ai_chat::services::{
+    SessionConnectionInfo, SessionService, extract_session_name, repository_io,
+};
 use crate::ai_chat::types::{ChatMessageUIGeneric, ChatRole, MessageExtension, NoExtension};
 use crate::llm::ProviderConfig;
 use crate::llm::chat_history::ChatSession;
@@ -92,7 +94,7 @@ impl<E: MessageExtension + Default> ChatEngine<E> {
     /// 确保会话存在，如果不存在则创建新会话
     ///
     /// 返回会话 ID。如果创建失败则返回 None。
-    pub fn ensure_session_id(
+    pub async fn ensure_session_id(
         &mut self,
         provider_id: &str,
         default_name: &str,
@@ -102,9 +104,13 @@ impl<E: MessageExtension + Default> ChatEngine<E> {
             return Some(id);
         }
 
-        match self
-            .session_service
-            .ensure_session(None, provider_id, default_name, connection_info)
+        let service = self.session_service.clone();
+        let provider_id = provider_id.to_string();
+        let default_name = default_name.to_string();
+        match repository_io(move || {
+            service.ensure_session(None, &provider_id, &default_name, connection_info)
+        })
+        .await
         {
             Ok(id) => {
                 self.session_id = Some(id);
@@ -122,25 +128,31 @@ impl<E: MessageExtension + Default> ChatEngine<E> {
     }
 
     /// 持久化用户消息，并在新会话时更新标题
-    pub fn persist_user_message(&mut self, session_id: i64, content: &str) {
-        let _ = self
-            .session_service
-            .add_user_message(session_id, content.to_string());
-
-        if self.is_new_session {
-            self.is_new_session = false;
-            let session_name = extract_session_name(content);
-            let _ = self
-                .session_service
-                .update_session_name(session_id, session_name);
+    pub async fn persist_user_message(&mut self, session_id: i64, content: &str) {
+        let service = self.session_service.clone();
+        let content = content.to_owned();
+        let is_new = std::mem::take(&mut self.is_new_session);
+        let result = repository_io(move || {
+            service.add_user_message(session_id, content.clone())?;
+            if is_new {
+                service.update_session_name(session_id, extract_session_name(&content))?;
+            }
+            Ok::<_, super::services::SessionError>(())
+        })
+        .await;
+        if let Err(error) = result {
+            warn!(%error, "Failed to save user message");
         }
     }
 
-    /// 持久化助手消息
-    pub fn persist_assistant_message(&self, session_id: i64, content: String) {
-        let _ = self
-            .session_service
-            .add_assistant_message(session_id, content);
+    /// 持久化助手消息；调用方必须等待保存结束后再允许下一轮发送。
+    pub async fn persist_assistant_message(&self, session_id: i64, content: String) {
+        let service = self.session_service.clone();
+        if let Err(error) =
+            repository_io(move || service.add_assistant_message(session_id, content)).await
+        {
+            warn!(%error, "Failed to save assistant message");
+        }
     }
 
     /// 开始新会话
@@ -170,7 +182,19 @@ impl<E: MessageExtension + Default> ChatEngine<E> {
     /// 更新流式消息内容
     pub fn update_streaming_content(&mut self, msg_id: &str, content: String) {
         if let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id) {
-            msg.content = content;
+            msg.set_content(content);
+        }
+    }
+
+    pub fn append_streaming_content(&mut self, msg_id: &str, delta: &str) {
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+            msg.append_content(delta);
+        }
+    }
+
+    pub fn append_streaming_reasoning(&mut self, msg_id: &str, delta: &str) {
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+            msg.reasoning_content.push_str(delta);
         }
     }
 
@@ -185,7 +209,7 @@ impl<E: MessageExtension + Default> ChatEngine<E> {
     pub fn finalize_streaming(&mut self, msg_id: &str, content: String) {
         if let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id) {
             msg.is_streaming = false;
-            msg.content = content;
+            msg.set_content(content);
             msg.extension.on_finalize_streaming();
         }
     }
@@ -194,7 +218,7 @@ impl<E: MessageExtension + Default> ChatEngine<E> {
     pub fn set_message_error(&mut self, msg_id: &str, error: String) {
         if let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id) {
             msg.is_streaming = false;
-            msg.content = error;
+            msg.set_content(error);
             msg.reasoning_content.clear();
         }
     }
@@ -227,12 +251,12 @@ impl<E: MessageExtension + Default> ChatEngine<E> {
         // 更新最后一条流式消息为取消状态
         if let Some(msg) = self.messages.iter_mut().rev().find(|m| m.is_streaming) {
             msg.is_streaming = false;
-            if msg.content.is_empty() {
-                msg.content = t!("AiChat.operation_cancelled").to_string();
+            if msg.content().is_empty() {
+                msg.set_content(t!("AiChat.operation_cancelled").to_string());
             } else {
-                msg.content
-                    .push_str(&t!("AiChat.operation_cancelled_markdown").to_string());
+                msg.append_content(&t!("AiChat.operation_cancelled_markdown"));
             }
+            msg.clear_cache();
         }
     }
 

@@ -20,7 +20,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme, IconName, Sizable, Size, WindowExt as _,
+    ActiveTheme, Disableable, IconName, Sizable, Size, WindowExt as _,
     button::{Button, ButtonVariants},
     dialog::DialogButtonProps,
     h_flex,
@@ -41,6 +41,10 @@ use tracing::{info, warn};
 // 使用引擎和渲染器
 use super::engine::ChatEngine;
 use super::rendering::ChatMessageRenderer;
+use super::services::{
+    HistoryLoadState, SendPreparationState, SessionError, SessionService, completion_save_error,
+    extract_session_name, repository_io,
+};
 use super::stream::{ChatStreamProcessor, StreamEvent};
 use super::types::{ChatMessageUI, MessageVariant, ToolCallStatus};
 // 使用共享组件
@@ -341,6 +345,13 @@ pub struct AiChatPanel {
     code_block_renderer: Option<Arc<CodeBlockRenderer>>,
     /// 面板所在窗口句柄（异步刷新 provider 时需回到自己的窗口更新选择器）
     window_handle: AnyWindowHandle,
+    history_load: HistoryLoadState,
+    send_preparation: SendPreparationState,
+    provider_load: HistoryLoadState,
+    session_list_load: HistoryLoadState,
+    history_before: Option<(i64, i64)>,
+    has_older_messages: bool,
+    loading_older_messages: bool,
 }
 
 impl AiChatPanel {
@@ -446,6 +457,13 @@ impl AiChatPanel {
             session_affinity: SessionAffinity::new(),
             code_block_renderer: None,
             window_handle,
+            history_load: HistoryLoadState::default(),
+            send_preparation: SendPreparationState::default(),
+            provider_load: HistoryLoadState::default(),
+            session_list_load: HistoryLoadState::default(),
+            history_before: None,
+            has_older_messages: false,
+            loading_older_messages: false,
         };
 
         // 加载 providers
@@ -462,12 +480,13 @@ impl AiChatPanel {
         self.is_logged_in = is_logged_in;
         // 必须回到面板自己的窗口更新选择器；激活窗口可能是设置弹窗等别的窗口
         let window_handle = self.window_handle;
+        let generation = self.provider_load.begin();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let providers = {
+            let providers = repository_io(move || {
                 let repo = match storage_manager.get::<ProviderRepository>() {
                     Some(r) => r,
-                    None => return,
+                    None => return Vec::new(),
                 };
                 let mut list = match repo.list() {
                     Ok(all) => all.into_iter().filter(|p| p.enabled).collect::<Vec<_>>(),
@@ -483,12 +502,16 @@ impl AiChatPanel {
                     list.retain(|p| !p.is_builtin());
                 }
                 list
-            };
+            })
+            .await;
 
             let _ = cx.update(|cx| {
                 let _ = window_handle.update(cx, |_, window, cx| {
                     if let Some(entity) = this.upgrade() {
                         entity.update(cx, |panel, cx| {
+                            if !panel.provider_load.accepts(generation) {
+                                return;
+                            }
                             panel.engine.provider_configs = providers.clone();
                             let items: Vec<_> =
                                 providers.iter().map(ProviderItem::from_config).collect();
@@ -642,37 +665,53 @@ impl AiChatPanel {
 
     // 创建新会话 - 同步返回，异步保存
     pub fn start_new_session(&mut self, cx: &mut Context<Self>) {
+        self.history_load.begin();
+        self.engine.cancel_current_operation();
         self.engine.start_new_session();
+        self.history_before = None;
+        self.has_older_messages = false;
+        self.loading_older_messages = false;
         self.session_affinity.reset();
         cx.notify();
     }
 
-    /// 确保会话存在，如果不存在则创建新会话
-    fn ensure_session_id(&mut self, provider_id: &str, cx: &mut Context<Self>) -> Option<i64> {
-        let result = self.engine.ensure_session_id(
-            provider_id,
-            t!("AiChat.new_session_name").as_ref(),
-            None,
-        );
-        if result.is_some() && self.engine.is_new_session {
-            // 新创建的会话，需要刷新历史列表（ensure_session_id 已经设置了 is_new_session）
-            self.load_history_sessions(cx);
-        }
-        result
-    }
-
-    /// 持久化用户消息，并在新会话时更新标题
-    fn persist_user_message(&mut self, session_id: i64, content: &str, cx: &mut Context<Self>) {
-        let was_new = self.engine.is_new_session;
-        self.engine.persist_user_message(session_id, content);
-        if was_new {
-            self.load_history_sessions(cx);
-        }
+    async fn prepare_send(
+        storage: StorageManager,
+        session_id: Option<i64>,
+        provider_id: String,
+        content: String,
+        history_count: usize,
+        agent: bool,
+    ) -> Result<(i64, Vec<Message>), SessionError> {
+        repository_io(move || {
+            let service = SessionService::new(storage.clone());
+            let sid = service.ensure_session(
+                session_id,
+                &provider_id,
+                &extract_session_name(&content),
+                None,
+            )?;
+            service.add_user_message(sid, content.clone())?;
+            let mut history =
+                Self::build_agent_history_messages(&storage, Some(sid), history_count, &content);
+            if !agent {
+                history.push(Message::text(Role::User, &content));
+            }
+            Ok((sid, history))
+        })
+        .await
     }
 
     /// 取消当前操作
     pub fn cancel_current_operation(&mut self, cx: &mut Context<Self>) {
+        let preparation_pending = self.send_preparation.cancel();
         self.engine.cancel_current_operation();
+        if preparation_pending {
+            // A blocking write cannot be cancelled. Wait for its session id before retry.
+            self.engine.is_loading = true;
+        } else {
+            self.history_load.begin();
+        }
         cx.notify();
     }
 
@@ -711,23 +750,31 @@ impl AiChatPanel {
         let global_state = cx.global::<GlobalStorageState>();
         let storage_manager = global_state.storage.clone();
 
+        let generation = self.session_list_load.begin();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let sessions = {
+            let sessions = repository_io(move || {
                 let session_repo = match storage_manager.get::<SessionRepository>() {
                     Some(r) => r,
-                    None => return,
+                    None => return Vec::new(),
                 };
                 match session_repo.list() {
                     Ok(s) => s,
-                    Err(_) => return,
+                    Err(error) => {
+                        warn!(%error, "Failed to load sessions");
+                        return Vec::new();
+                    }
                 }
-            };
+            })
+            .await;
 
             if let Some(entity) = this.upgrade() {
                 let _ = cx.update(|cx| {
                     if let Some(window_id) = cx.active_window() {
                         let _ = cx.update_window(window_id, |_, window, cx| {
                             entity.update(cx, |this, cx| {
+                                if !this.session_list_load.accepts(generation) {
+                                    return;
+                                }
                                 this.engine.history_sessions = sessions;
                                 this.update_session_list(window, cx);
                                 cx.notify();
@@ -790,28 +837,30 @@ impl AiChatPanel {
         let storage_manager = global_state.storage.clone();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let delete_ok = {
+            let delete_ok = repository_io(move || {
                 let session_repo = match storage_manager.get::<SessionRepository>() {
                     Some(r) => r,
-                    None => return,
+                    None => return false,
                 };
                 let message_repo = match storage_manager.get::<MessageRepository>() {
                     Some(r) => r,
-                    None => return,
+                    None => return false,
                 };
                 message_repo.delete_by_session(session_id).is_ok()
                     && session_repo.delete(session_id).is_ok()
-            };
+            })
+            .await;
 
             if delete_ok {
                 if let Some(entity) = this.upgrade() {
                     let _ = cx.update(|cx| {
                         entity.update(cx, |this, cx| {
                             if this.engine.session_id == Some(session_id) {
-                                this.engine.session_id = None;
-                                this.engine.messages.clear();
+                                this.start_new_session(cx);
                             }
+                            this.session_list_load.begin();
                             this.engine.history_sessions.retain(|s| s.id != session_id);
+                            this.load_history_sessions(cx);
                             cx.notify();
                         });
                     });
@@ -879,10 +928,10 @@ impl AiChatPanel {
         let storage_manager = global_state.storage.clone();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let renamed = {
+            let renamed = repository_io(move || {
                 let session_repo = match storage_manager.get::<SessionRepository>() {
                     Some(r) => r,
-                    None => return,
+                    None => return false,
                 };
                 if let Ok(Some(mut session)) = session_repo.get(session_id) {
                     session.name = new_name;
@@ -890,7 +939,8 @@ impl AiChatPanel {
                 } else {
                     false
                 }
-            };
+            })
+            .await;
 
             if renamed {
                 if let Some(entity) = this.upgrade() {
@@ -906,38 +956,82 @@ impl AiChatPanel {
     }
 
     fn load_session(&mut self, session_id: i64, cx: &mut Context<Self>) {
-        let global_state = cx.global::<GlobalStorageState>();
-        let storage_manager = global_state.storage.clone();
+        self.engine.cancel_current_operation();
+        self.engine.session_id = Some(session_id);
+        self.engine.messages.clear();
+        self.engine.is_loading = true;
+        self.history_before = None;
+        self.has_older_messages = false;
+        self.loading_older_messages = false;
+        self.session_affinity.reset();
+        self.history_popover_open = false;
+        self.load_history_page(session_id, None, cx);
+        cx.notify();
+    }
 
+    fn load_history_page(
+        &mut self,
+        session_id: i64,
+        before: Option<(i64, i64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.history_load.begin();
+        let storage = cx.global::<GlobalStorageState>().storage.clone();
+        self.loading_older_messages = true;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let messages = {
-                let message_repo = match storage_manager.get::<MessageRepository>() {
-                    Some(r) => r,
-                    None => return,
-                };
-                match message_repo.list_by_session(session_id) {
-                    Ok(m) => m,
-                    Err(_) => return,
+            let result = repository_io(move || {
+                storage
+                    .get::<MessageRepository>()
+                    .ok_or_else(|| anyhow::anyhow!("Message repository unavailable"))?
+                    .list_before(session_id, before, 101)
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.history_load.accepts(generation)
+                    || this.engine.session_id != Some(session_id)
+                {
+                    return;
                 }
-            };
-
-            if let Some(entity) = this.upgrade() {
-                let _ = cx.update(|cx| {
-                    entity.update(cx, |this, cx| {
-                        this.engine.session_id = Some(session_id);
-                        this.engine.messages = ChatEngine::messages_from_history(&messages);
-                        this.session_affinity.reset();
-                        this.history_popover_open = false;
-                        cx.notify();
-                    });
-                });
-            }
+                this.loading_older_messages = false;
+                if before.is_none() {
+                    this.engine.is_loading = false;
+                }
+                match result {
+                    Ok(mut messages) => {
+                        this.has_older_messages = messages.len() > 100;
+                        if this.has_older_messages {
+                            messages.remove(0);
+                        }
+                        this.history_before = messages.first().map(|m| (m.created_at, m.id));
+                        let mut page = ChatEngine::messages_from_history(&messages);
+                        if before.is_some() {
+                            page.append(&mut this.engine.messages);
+                        }
+                        this.engine.messages = page;
+                    }
+                    Err(error) => {
+                        warn!(%error, "Failed to load chat history");
+                        this.engine.push_assistant(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
+    fn load_older_messages(&mut self, cx: &mut Context<Self>) {
+        if self.loading_older_messages || self.engine.is_loading || !self.has_older_messages {
+            return;
+        }
+        if let (Some(sid), Some(before)) = (self.engine.session_id, self.history_before) {
+            self.load_history_page(sid, Some(before), cx);
+        }
+    }
+
     fn send_message(&mut self, content: String, cx: &mut Context<Self>) {
-        if content.trim().is_empty() || self.engine.is_loading {
+        if content.trim().is_empty() || self.engine.is_loading || self.send_preparation.is_pending()
+        {
             return;
         }
         // 浏览中清空后禁止提交（按用户澄清 B）
@@ -968,10 +1062,11 @@ impl AiChatPanel {
             }
         };
 
-        // 确保会话存在并持久化用户消息
-        if let Some(session_id) = self.ensure_session_id(&provider_id_str, cx) {
-            self.persist_user_message(session_id, &content, cx);
+        if !self.send_preparation.begin() {
+            return;
         }
+        let operation_generation = self.history_load.begin();
+        self.loading_older_messages = false;
 
         let global_provider_state = cx.global::<GlobalProviderState>().clone();
         let global_state = cx.global::<GlobalStorageState>();
@@ -1010,47 +1105,59 @@ impl AiChatPanel {
         // tokio worker 线程（worker 自带 reactor 上下文），无需主线程 enter()。
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            if cancel_token.is_cancelled() {
+            let prepared = Self::prepare_send(
+                storage_manager.clone(),
+                session_id,
+                provider_id_str,
+                content,
+                history_count,
+                false,
+            )
+            .await;
+            let cancelled = this
+                .update(cx, |this, _| this.send_preparation.finish())
+                .unwrap_or(true);
+            let (sid, mut messages) = match prepared {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.history_load.accepts(operation_generation) {
+                            return;
+                        }
+                        if !cancelled {
+                            this.engine
+                                .set_message_error(&assistant_msg_id, error.to_string());
+                        }
+                        this.engine.is_loading = false;
+                        this.engine.cancel_token = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let session_id = Some(sid);
+            let active = this
+                .update(cx, |this, cx| {
+                    if !this.history_load.accepts(operation_generation) {
+                        return false;
+                    }
+                    this.engine.session_id = session_id;
+                    this.load_history_sessions(cx);
+                    if cancelled {
+                        this.engine.is_loading = false;
+                        this.history_load.begin();
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !active || cancel_token.is_cancelled() {
                 return;
             }
-
-            // 构建聊天历史消息
-            let messages: Vec<Message> = {
-                let mut messages = if let Some(sid) = session_id {
-                    if let Some(message_repo) = storage_manager.get::<MessageRepository>() {
-                        // 下推 LIMIT：只取最近 history_count 条，
-                        // 避免把整段会话读进内存后再截断
-                        match message_repo.list_by_session_limit(
-                            sid,
-                            i32::try_from(history_count).unwrap_or(i32::MAX),
-                        ) {
-                            Ok(messages) => messages
-                                .iter()
-                                .map(|msg| {
-                                    let role = match msg.role.as_str() {
-                                        "user" => Role::User,
-                                        "assistant" => Role::Assistant,
-                                        "system" => Role::System,
-                                        _ => Role::User,
-                                    };
-                                    Message::text(role, &msg.content)
-                                })
-                                .collect(),
-                            Err(_) => vec![Message::text(Role::User, &content)],
-                        }
-                    } else {
-                        vec![Message::text(Role::User, &content)]
-                    }
-                } else {
-                    vec![Message::text(Role::User, &content)]
-                };
-
-                if let Some(instruction) = system_instruction.as_deref() {
-                    messages.insert(0, Message::text(Role::System, instruction));
-                }
-
-                messages
-            };
+            if let Some(instruction) = system_instruction {
+                messages.insert(0, Message::text(Role::System, instruction));
+            }
 
             // 直接使用 ChatStreamProcessor 进行流式对话
             let mut rx = match ChatStreamProcessor::start(
@@ -1072,6 +1179,9 @@ impl AiChatPanel {
                         let error_msg = e.to_string();
                         let _ = cx.update(|cx| {
                             entity.update(cx, |this, cx| {
+                                if !this.history_load.accepts(operation_generation) {
+                                    return;
+                                }
                                 this.engine.set_message_error(&msg_id, error_msg);
                                 this.engine.is_loading = false;
                                 this.engine.cancel_token = None;
@@ -1086,12 +1196,15 @@ impl AiChatPanel {
             // 处理流式事件
             while let Some(event) = rx.recv().await {
                 match event {
-                    StreamEvent::ContentDelta { full_content, .. } => {
+                    StreamEvent::ContentDelta { delta } => {
                         if let Some(entity) = this.upgrade() {
                             let msg_id = assistant_msg_id.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
-                                    this.engine.update_streaming_content(&msg_id, full_content);
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
+                                    this.engine.append_streaming_content(&msg_id, &delta);
                                     this.engine.scroll_to_bottom();
                                     cx.notify();
                                 })
@@ -1100,13 +1213,15 @@ impl AiChatPanel {
                             return;
                         }
                     }
-                    StreamEvent::ReasoningDelta { full_reasoning, .. } => {
+                    StreamEvent::ReasoningDelta { delta } => {
                         if let Some(entity) = this.upgrade() {
                             let msg_id = assistant_msg_id.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
-                                    this.engine
-                                        .update_streaming_reasoning(&msg_id, full_reasoning);
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
+                                    this.engine.append_streaming_reasoning(&msg_id, &delta);
                                     this.engine.scroll_to_bottom();
                                     cx.notify();
                                 })
@@ -1116,43 +1231,48 @@ impl AiChatPanel {
                         }
                     }
                     StreamEvent::Completed { full_content } => {
-                        if let Some(entity) = this.upgrade() {
-                            let msg_id = assistant_msg_id.clone();
-                            let storage_for_save = storage_manager.clone();
-                            cx.update(|cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.engine
-                                        .finalize_streaming(&msg_id, full_content.clone());
-                                    this.engine.is_loading = false;
+                        let accepted = this
+                            .update(cx, |this, cx| {
+                                if !this
+                                    .send_preparation
+                                    .begin_completion(&this.history_load, operation_generation)
+                                {
+                                    return false;
+                                }
+                                if this.history_load.accepts(operation_generation) {
                                     this.engine.cancel_token = None;
-                                    this.engine.scroll_to_bottom();
-
-                                    // 持久化助手消息
-                                    if let Some(sid) = session_id {
-                                        let content_to_save = full_content;
-                                        let storage = storage_for_save;
-                                        cx.spawn(async move |_this, _cx: &mut AsyncApp| {
-                                            if let Some(repo) = storage.get::<MessageRepository>() {
-                                                let mut msg = ChatMessage::new(
-                                                    sid,
-                                                    "assistant".to_string(),
-                                                    content_to_save,
-                                                );
-                                                if let Err(e) = repo.insert(&mut msg) {
-                                                    warn!(
-                                                        "Failed to save assistant message: {}",
-                                                        e
-                                                    );
-                                                }
-                                            }
-                                        })
-                                        .detach();
-                                    }
-
                                     cx.notify();
-                                })
-                            });
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !accepted {
+                            break;
                         }
+                        let service = SessionService::new(storage_manager.clone());
+                        let content_to_save = full_content.clone();
+                        let save_result = repository_io(move || {
+                            service.add_assistant_message(sid, content_to_save)
+                        })
+                        .await;
+                        let save_error = completion_save_error(save_result);
+                        let _ = this.update(cx, |this, cx| {
+                            this.send_preparation.finish_completion(save_error);
+                            if !this.history_load.accepts(operation_generation) {
+                                if this.engine.session_id == Some(sid) {
+                                    this.engine.is_loading = true;
+                                    this.load_history_page(sid, None, cx);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            this.engine
+                                .finalize_streaming(&assistant_msg_id, full_content);
+                            this.engine.is_loading = false;
+                            this.engine.cancel_token = None;
+                            this.engine.scroll_to_bottom();
+                            cx.notify();
+                        });
                         break;
                     }
                     StreamEvent::Error { message } => {
@@ -1160,6 +1280,9 @@ impl AiChatPanel {
                             let msg_id = assistant_msg_id.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
                                     this.engine.set_message_error(&msg_id, message);
                                     this.engine.is_loading = false;
                                     this.engine.cancel_token = None;
@@ -1175,6 +1298,9 @@ impl AiChatPanel {
                         if let Some(entity) = this.upgrade() {
                             let _ = cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
                                     this.engine.is_loading = false;
                                     this.engine.cancel_token = None;
                                     cx.notify();
@@ -1208,10 +1334,11 @@ impl AiChatPanel {
             }
         };
 
-        // 确保会话存在并持久化用户消息
-        if let Some(session_id) = self.ensure_session_id(&provider_id_str, cx) {
-            self.persist_user_message(session_id, &content, cx);
+        if !self.send_preparation.begin() {
+            return;
         }
+        let operation_generation = self.history_load.begin();
+        self.loading_older_messages = false;
 
         let global_provider_state = cx.global::<GlobalProviderState>().clone();
         let storage_manager = cx.global::<GlobalStorageState>().storage.clone();
@@ -1235,20 +1362,63 @@ impl AiChatPanel {
         let mut affinity = self.session_affinity.clone();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            // 构建聊天历史（agent 自带系统提示词，不注入 system_instruction）
-            let history = Self::build_agent_history_messages(
-                &storage_manager,
+            let prepared = Self::prepare_send(
+                storage_manager.clone(),
                 session_id,
+                provider_id_str,
+                content.clone(),
                 history_count,
-                &content,
-            );
+                true,
+            )
+            .await;
+            let cancelled = this
+                .update(cx, |this, _| this.send_preparation.finish())
+                .unwrap_or(true);
+            let (sid, history) = match prepared {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.history_load.accepts(operation_generation) {
+                            return;
+                        }
+                        if !cancelled {
+                            this.engine
+                                .set_message_error(&assistant_msg_id, error.to_string());
+                        }
+                        this.engine.is_loading = false;
+                        this.engine.cancel_token = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let session_id = Some(sid);
+            let active = this
+                .update(cx, |this, cx| {
+                    if !this.history_load.accepts(operation_generation) {
+                        return false;
+                    }
+                    this.engine.session_id = session_id;
+                    this.load_history_sessions(cx);
+                    if cancelled {
+                        this.engine.is_loading = false;
+                        this.history_load.begin();
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !active || cancel_token.is_cancelled() {
+                return;
+            }
 
             let mut ctx_agent = AgentContext::new(
                 content,
                 history,
                 provider_config,
                 global_provider_state,
-                storage_manager,
+                storage_manager.clone(),
                 cancel_token,
             )
             .with_session_id(session_id);
@@ -1257,6 +1427,9 @@ impl AiChatPanel {
             if let Some(entity) = this.upgrade() {
                 cx.update(|cx| {
                     entity.update(cx, |this, _cx| {
+                        if !this.history_load.accepts(operation_generation) {
+                            return;
+                        }
                         for injector in &this.capability_injectors {
                             injector(&mut ctx_agent);
                         }
@@ -1299,6 +1472,9 @@ impl AiChatPanel {
                                 .to_string();
                         let _ = cx.update(|cx| {
                             entity.update(cx, |this, cx| {
+                                if !this.history_load.accepts(operation_generation) {
+                                    return;
+                                }
                                 this.engine.set_message_error(&msg_id, error_msg);
                                 this.engine.is_loading = false;
                                 this.engine.cancel_token = None;
@@ -1315,6 +1491,9 @@ impl AiChatPanel {
                 let affinity_clone = affinity.clone();
                 cx.update(|cx| {
                     entity.update(cx, |this, _cx| {
+                        if !this.history_load.accepts(operation_generation) {
+                            return;
+                        }
                         this.session_affinity = affinity_clone;
                     });
                 });
@@ -1322,7 +1501,7 @@ impl AiChatPanel {
 
             // __AGENT_EVENT_LOOP__
             let mut full_content = String::new();
-            let mut full_reasoning = String::new();
+            let mut last_refresh = std::time::Instant::now();
             while let Some(event) = rx.recv().await {
                 match event {
                     AgentEvent::Progress(stage) => {
@@ -1330,6 +1509,9 @@ impl AiChatPanel {
                             let msg_id = assistant_msg_id.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
                                     if let Some(msg) =
                                         this.engine.messages.iter_mut().find(|m| m.id == msg_id)
                                     {
@@ -1348,14 +1530,23 @@ impl AiChatPanel {
                     }
                     AgentEvent::TextDelta(delta) => {
                         full_content.push_str(&delta);
+                        let refresh =
+                            last_refresh.elapsed() >= std::time::Duration::from_millis(50);
+                        if refresh {
+                            last_refresh = std::time::Instant::now();
+                        }
                         if let Some(entity) = this.upgrade() {
                             let msg_id = assistant_msg_id.clone();
-                            let content_clone = full_content.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
-                                    this.engine.update_streaming_content(&msg_id, content_clone);
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
+                                    this.engine.append_streaming_content(&msg_id, &delta);
                                     this.engine.scroll_to_bottom();
-                                    cx.notify();
+                                    if refresh {
+                                        cx.notify();
+                                    }
                                 });
                             });
                         } else {
@@ -1363,15 +1554,22 @@ impl AiChatPanel {
                         }
                     }
                     AgentEvent::ReasoningDelta(delta) => {
-                        full_reasoning.push_str(&delta);
+                        let refresh =
+                            last_refresh.elapsed() >= std::time::Duration::from_millis(50);
+                        if refresh {
+                            last_refresh = std::time::Instant::now();
+                        }
                         if let Some(entity) = this.upgrade() {
                             let msg_id = assistant_msg_id.clone();
-                            let reasoning_clone = full_reasoning.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
-                                    this.engine
-                                        .update_streaming_reasoning(&msg_id, reasoning_clone);
-                                    cx.notify();
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
+                                    this.engine.append_streaming_reasoning(&msg_id, &delta);
+                                    if refresh {
+                                        cx.notify();
+                                    }
                                 });
                             });
                         } else {
@@ -1389,6 +1587,9 @@ impl AiChatPanel {
                             let msg_id = assistant_msg_id.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
                                     this.insert_tool_call_message(
                                         &msg_id,
                                         call_id,
@@ -1413,6 +1614,9 @@ impl AiChatPanel {
                         if let Some(entity) = this.upgrade() {
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
                                     this.update_tool_call_message(&call_id, ok, output);
                                     cx.notify();
                                 });
@@ -1422,32 +1626,53 @@ impl AiChatPanel {
                         }
                     }
                     AgentEvent::Completed(result) => {
-                        if let Some(entity) = this.upgrade() {
-                            // result.content 是权威终态（含 fenced 工具记录）；
-                            // 仅在为空时回落到流式累积内容
-                            let final_content = if result.content.is_empty() {
-                                full_content.clone()
-                            } else {
-                                result.content
-                            };
-                            // 实时会话已由独立工具卡片展示，展示内容剥离 fenced 记录块避免重复渲染；
-                            // 持久化仍保留完整内容（重载时由卡片渲染器重建）
-                            let display_content = strip_tool_record_blocks(&final_content);
-                            let msg_id = assistant_msg_id.clone();
-                            cx.update(|cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.engine.finalize_streaming(&msg_id, display_content);
-                                    this.engine.is_loading = false;
+                        let accepted = this
+                            .update(cx, |this, cx| {
+                                if !this
+                                    .send_preparation
+                                    .begin_completion(&this.history_load, operation_generation)
+                                {
+                                    return false;
+                                }
+                                if this.history_load.accepts(operation_generation) {
                                     this.engine.cancel_token = None;
-                                    this.engine.scroll_to_bottom();
-                                    // 持久化助手消息（含 fenced 工具记录）
-                                    if let Some(sid) = session_id {
-                                        this.engine.persist_assistant_message(sid, final_content);
-                                    }
                                     cx.notify();
-                                });
-                            });
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !accepted {
+                            break;
                         }
+                        let final_content = if result.content.is_empty() {
+                            full_content
+                        } else {
+                            result.content
+                        };
+                        let display_content = strip_tool_record_blocks(&final_content);
+                        let service = SessionService::new(storage_manager.clone());
+                        let save_result = repository_io(move || {
+                            service.add_assistant_message(sid, final_content)
+                        })
+                        .await;
+                        let save_error = completion_save_error(save_result);
+                        let _ = this.update(cx, |this, cx| {
+                            this.send_preparation.finish_completion(save_error);
+                            if !this.history_load.accepts(operation_generation) {
+                                if this.engine.session_id == Some(sid) {
+                                    this.engine.is_loading = true;
+                                    this.load_history_page(sid, None, cx);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            this.engine
+                                .finalize_streaming(&assistant_msg_id, display_content);
+                            this.engine.is_loading = false;
+                            this.engine.cancel_token = None;
+                            this.engine.scroll_to_bottom();
+                            cx.notify();
+                        });
                         break;
                     }
                     AgentEvent::Error(message) => {
@@ -1455,6 +1680,9 @@ impl AiChatPanel {
                             let msg_id = assistant_msg_id.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
                                     this.engine.set_message_error(&msg_id, message);
                                     this.engine.is_loading = false;
                                     this.engine.cancel_token = None;
@@ -1471,6 +1699,9 @@ impl AiChatPanel {
                             let msg_id = assistant_msg_id.clone();
                             cx.update(|cx| {
                                 entity.update(cx, |this, cx| {
+                                    if !this.history_load.accepts(operation_generation) {
+                                        return;
+                                    }
                                     if !full_content.is_empty() {
                                         this.engine
                                             .finalize_streaming(&msg_id, full_content.clone());
@@ -1536,6 +1767,13 @@ impl AiChatPanel {
             },
             None => vec![Message::text(Role::User, content)],
         };
+        // A bounded history page may start inside a tool-call group. Those leading
+        // results have no assistant call in this request and must be omitted.
+        let orphan_prefix = messages
+            .iter()
+            .take_while(|message| message.role == Role::Tool)
+            .count();
+        messages.drain(..orphan_prefix);
         // 去掉末尾与当前输入重复的用户消息（user_input 由 AgentContext 单独携带）
         if messages
             .last()
@@ -1687,6 +1925,18 @@ impl AiChatPanel {
                 v_flex()
                     .w_full()
                     .gap_4()
+                    .when(self.has_older_messages, |list| {
+                        list.child(
+                            Button::new("chat-load-older")
+                                .label(t!("AiChat.load_older_messages").to_string())
+                                .ghost()
+                                .small()
+                                .disabled(self.loading_older_messages || self.engine.is_loading)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.load_older_messages(cx)),
+                                ),
+                        )
+                    })
                     .children(self.engine.messages.iter().map(|msg| {
                         ChatMessageRenderer::render_message(
                             msg,
@@ -1700,6 +1950,9 @@ impl AiChatPanel {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine.is_loading || self.send_preparation.is_pending() {
+            return;
+        }
         let content = self.ai_input_state.read(cx).value().to_string();
         if content.trim().is_empty() {
             return;
@@ -1924,6 +2177,7 @@ impl AiChatPanel {
                             .primary()
                             .icon(IconName::ArrowRight)
                             .label(t!("AiChat.send").to_string())
+                            .disabled(self.engine.is_loading || self.send_preparation.is_pending())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             }))
@@ -1991,6 +2245,30 @@ impl Render for AiChatPanel {
                 .bg(bg_color)
                 .text_color(fg_color)
                 .child(self.render_header(window, cx))
+                .when_some(
+                    self.send_preparation.completion_error().map(str::to_owned),
+                    |this, error| {
+                        this.child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(div().flex_1().child(error))
+                                .child(
+                                    Button::new("dismiss-chat-save-error")
+                                        .icon(IconName::Close)
+                                        .ghost()
+                                        .small()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.send_preparation.dismiss_completion_error();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    },
+                )
                 .child(self.render_messages(window, cx))
                 .child(self.render_input(window, cx)),
         )
@@ -2061,8 +2339,12 @@ fn chat_message_to_llm_message(msg: &ChatMessage) -> Message {
 }
 
 #[cfg(test)]
+// Test setup and assertions intentionally fail fast when an invariant is broken.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    include!("completion_tests.rs");
 
     fn temp_storage() -> StorageManager {
         let path =
@@ -2076,6 +2358,152 @@ mod tests {
         let storage = temp_storage();
         let history = AiChatPanel::build_agent_history_messages(&storage, None, 0, "你好");
         assert!(history.is_empty());
+    }
+
+    #[test]
+    fn prepared_send_persists_user_before_loading_model_history() {
+        let storage = temp_storage();
+        storage.register(SessionRepository::new(storage.connection()));
+        storage.register(MessageRepository::new(storage.connection()));
+        let (sid, history) = smol::block_on(AiChatPanel::prepare_send(
+            storage.clone(),
+            None,
+            "provider".into(),
+            "first".into(),
+            10,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content_as_text(), "first");
+        SessionService::new(storage.clone())
+            .add_assistant_message(sid, "reply".into())
+            .unwrap();
+        let (next_sid, history) = smol::block_on(AiChatPanel::prepare_send(
+            storage.clone(),
+            Some(sid),
+            "provider".into(),
+            "second".into(),
+            10,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(next_sid, sid);
+        assert_eq!(
+            history
+                .iter()
+                .map(Message::content_as_text)
+                .collect::<Vec<_>>(),
+            vec!["first", "reply"]
+        );
+        let rows = storage
+            .get::<MessageRepository>()
+            .unwrap()
+            .list_by_session(sid)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            vec!["first", "reply", "second"]
+        );
+    }
+
+    #[test]
+    fn cancelled_preparation_blocks_retry_until_saved_session_is_known() {
+        let storage = temp_storage();
+        storage.register(SessionRepository::new(storage.connection()));
+        storage.register(MessageRepository::new(storage.connection()));
+        let mut gate = super::super::services::SendPreparationState::default();
+        assert!(gate.begin());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_storage = storage.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            smol::block_on(AiChatPanel::prepare_send(
+                worker_storage,
+                None,
+                "provider".into(),
+                "A".into(),
+                10,
+                false,
+            ))
+            .unwrap()
+        });
+        started_rx.recv().unwrap();
+        assert!(gate.cancel());
+        let retry_allowed = gate.begin();
+        release_tx.send(()).unwrap();
+        let (sid, _) = worker.join().unwrap();
+        assert!(
+            !retry_allowed,
+            "cancelled blocking I/O must finish before another send can start"
+        );
+        assert!(gate.finish());
+        assert!(gate.begin());
+        let (same_sid, _) = smol::block_on(AiChatPanel::prepare_send(
+            storage.clone(),
+            Some(sid),
+            "provider".into(),
+            "B".into(),
+            10,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(same_sid, sid);
+        let rows = storage
+            .get::<MessageRepository>()
+            .unwrap()
+            .list_by_session(sid)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(
+            storage
+                .get::<SessionRepository>()
+                .unwrap()
+                .list()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn model_history_drops_orphan_tool_result_at_page_boundary() {
+        let storage = temp_storage();
+        storage.register(SessionRepository::new(storage.connection()));
+        storage.register(MessageRepository::new(storage.connection()));
+        let sid = storage
+            .get::<SessionRepository>()
+            .unwrap()
+            .insert(&mut crate::llm::chat_history::ChatSession::new(
+                "tools".into(),
+                "provider".into(),
+            ))
+            .unwrap();
+        let repo = storage.get::<MessageRepository>().unwrap();
+        repo.insert(&mut ChatMessage::assistant_tool_calls(
+            sid,
+            "".into(),
+            "[]".into(),
+        ))
+        .unwrap();
+        repo.insert(&mut ChatMessage::tool_result(
+            sid,
+            "call".into(),
+            "result".into(),
+        ))
+        .unwrap();
+        repo.insert(&mut ChatMessage::user(sid, "next".into()))
+            .unwrap();
+        let history = AiChatPanel::build_agent_history_messages(&storage, Some(sid), 2, "next");
+        assert!(
+            history.is_empty(),
+            "a truncated tool result must not reach the model without its assistant call"
+        );
     }
 
     /// 末尾与当前输入重复的用户消息会被去除（user_input 由 AgentContext 单独携带）
