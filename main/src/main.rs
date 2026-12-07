@@ -16,6 +16,7 @@ mod saved_connection_picker;
 mod secure_file;
 mod setting_tab;
 mod settings;
+mod startup_timing;
 mod sync_server_theme;
 mod update;
 
@@ -36,18 +37,22 @@ fn main() {
         return;
     }
 
+    let mut startup = startup_timing::StartupTiming::new();
     let app = Application::new()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed);
 
     app.run(move |cx| {
         let settings = omnihub_app::init(cx);
+        startup.stage("application_and_services");
 
         let hotkey_migration = setting_tab::init_settings_with(cx, Some(settings));
+        startup.stage("settings_and_hotkey_migration");
         bootstrap::theme::init_theme_runtime(cx);
         bootstrap::window::init_global_runtime_state(cx);
         let options = bootstrap::window::main_window_options(cx);
 
+        startup.stage("theme_and_window_options");
         cx.spawn(async move |cx| {
             cx.open_window(options, |window, cx| {
                 // 消除linux中可能出现的窗口直角
@@ -55,10 +60,14 @@ fn main() {
                     setting_tab::AppSettings::global(cx).window_corner_radius(),
                 );
                 window.activate_window();
+                startup.stage("window_open");
                 app_init::init_window_systems(window, cx);
+                startup.stage("window_systems");
                 update::schedule_update_check(window, cx);
                 let view = cx.new(|cx| OmniHubApp::new(window, cx));
+                startup.stage("main_view");
                 let root = cx.new(|cx| Root::new(view, window, cx));
+                startup.stage("root_view_ready");
                 maybe_show_hotkey_migration_toast(&hotkey_migration, window, cx);
                 root
             })?;

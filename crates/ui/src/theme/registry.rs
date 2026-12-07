@@ -1,6 +1,6 @@
 use crate::{Theme, ThemeColor, ThemeConfig, ThemeMode, ThemeSet, highlighter::HighlightTheme};
 use anyhow::Result;
-use gpui::{App, Global, SharedString};
+use gpui::{App, Global, SharedString, Task};
 use notify::Watcher as _;
 use std::{
     collections::HashMap,
@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, LazyLock},
+    time::Duration,
 };
 
 const DEFAULT_THEME: &str = include_str!("./default-theme.json");
@@ -78,6 +79,8 @@ pub struct ThemeRegistry {
     default_themes: HashMap<ThemeMode, Rc<ThemeConfig>>,
     themes: HashMap<SharedString, Rc<ThemeConfig>>,
     has_custom_themes: bool,
+    loaded_snapshot: Option<Vec<u8>>,
+    watch_task: Option<Task<()>>,
 }
 
 impl Global for ThemeRegistry {}
@@ -98,20 +101,27 @@ impl ThemeRegistry {
     where
         F: Fn(&mut App) + 'static,
     {
-        Self::global_mut(cx).themes_dir = themes_dir.clone();
-
-        // Load theme in the background.
-        cx.spawn(async move |cx| {
-            _ = cx.update(|cx| {
-                if let Err(err) = Self::_watch_themes_dir(themes_dir, cx) {
-                    tracing::error!("Failed to watch themes directory: {}", err);
+        let registry = Self::global_mut(cx);
+        registry.themes_dir = themes_dir.clone();
+        // Replacing the task cancels any old directory's pending apply.
+        registry.watch_task.take();
+        let task = cx.spawn(async move |cx| {
+            let (tx, rx) = smol::channel::bounded(1);
+            let watch_dir = themes_dir.clone();
+            let watcher = smol::unblock(move || create_theme_watcher(&watch_dir, tx)).await;
+            if let Err(error) = &watcher {
+                tracing::error!(%error, "Failed to watch themes directory");
+            }
+            Self::load_and_apply(themes_dir.clone(), cx).await;
+            _ = cx.update(on_load);
+            if watcher.is_ok() {
+                while next_theme_change(&rx, Duration::from_millis(150)).await {
+                    Self::load_and_apply(themes_dir.clone(), cx).await;
                 }
-
-                Self::reload_themes(cx);
-                on_load(cx);
-            });
-        })
-        .detach();
+            }
+            drop(watcher);
+        });
+        Self::global_mut(cx).watch_task = Some(task);
 
         Ok(())
     }
@@ -173,104 +183,47 @@ impl ThemeRegistry {
             .collect();
     }
 
-    fn _watch_themes_dir(themes_dir: PathBuf, cx: &mut App) -> anyhow::Result<()> {
-        if !themes_dir.exists() {
-            fs::create_dir_all(&themes_dir)?;
-        }
-
-        let (tx, rx) = smol::channel::bounded(100);
-        let mut watcher =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                if let Ok(event) = &res {
-                    match event.kind {
-                        notify::EventKind::Create(_)
-                        | notify::EventKind::Modify(_)
-                        | notify::EventKind::Remove(_) => {
-                            if let Err(err) = tx.send_blocking(res) {
-                                tracing::error!("Failed to send theme event: {:?}", err);
-                            }
-                        }
-                        _ => {}
+    async fn load_and_apply(themes_dir: PathBuf, cx: &mut gpui::AsyncApp) {
+        let snapshot = smol::unblock(move || load_theme_snapshot(&themes_dir)).await;
+        match snapshot {
+            Ok(snapshot) => {
+                _ = cx.update(move |cx| {
+                    // global_mut itself notifies observers, so compare first.
+                    if Self::global(cx).needs_snapshot(&snapshot) {
+                        Self::global_mut(cx).apply_snapshot(snapshot);
                     }
-                }
-            })?;
-
-        cx.spawn(async move |cx| {
-            if let Err(err) = watcher.watch(&themes_dir, notify::RecursiveMode::Recursive) {
-                tracing::error!("Failed to watch themes directory: {:?}", err);
+                });
             }
-
-            while (rx.recv().await).is_ok() {
-                tracing::info!("Reloading themes...");
-                _ = cx.update(Self::reload_themes);
-            }
-        })
-        .detach();
-
-        Ok(())
-    }
-
-    fn reload_themes(cx: &mut App) {
-        let registry = Self::global_mut(cx);
-        match registry.reload() {
-            Ok(_) => {
-                tracing::info!("Themes reloaded successfully.");
-            }
-            Err(e) => tracing::error!("Failed to reload themes: {:?}", e),
+            Err(error) => tracing::error!(%error, "Failed to load themes"),
         }
     }
 
-    /// Reload themes from the `themes_dir`.
-    fn reload(&mut self) -> Result<()> {
-        let mut themes = vec![];
+    fn needs_snapshot(&self, snapshot: &ThemeSnapshot) -> bool {
+        self.loaded_snapshot.as_ref() != Some(&snapshot.identity)
+    }
 
-        if self.themes_dir.exists() {
-            for entry in fs::read_dir(&self.themes_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_file() && is_supported_theme_file(&path) {
-                    let file_content = fs::read_to_string(path.clone())?;
-
-                    match parse_theme_set(&path, &file_content) {
-                        Ok(theme_set) => {
-                            themes.extend(theme_set.themes);
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "ignored invalid theme file: {}, {}",
-                                path.display(),
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        self.themes.clear();
-        for theme in self.default_themes.values() {
-            self.themes
-                .insert(theme.name.clone(), Rc::new((**theme).clone()));
-        }
-
-        for theme in themes.iter() {
+    fn apply_snapshot(&mut self, snapshot: ThemeSnapshot) {
+        self.default_themes.clear();
+        self.init_default_themes();
+        self.has_custom_themes = false;
+        for theme in snapshot.themes {
             if self.themes.contains_key(&theme.name) {
                 continue;
             }
-
+            let theme = Rc::new(theme);
             if theme.is_default {
-                self.default_themes
-                    .insert(theme.mode, Rc::new(theme.clone()));
+                self.default_themes.insert(theme.mode, theme.clone());
             }
-
             self.has_custom_themes = true;
-            self.themes
-                .insert(theme.name.clone(), Rc::new(theme.clone()));
+            self.themes.insert(theme.name.clone(), theme);
         }
-
-        Ok(())
+        self.loaded_snapshot = Some(snapshot.identity);
     }
 }
+
+#[path = "registry_loader.rs"]
+mod registry_loader;
+use registry_loader::*;
 
 fn is_supported_theme_file(path: &Path) -> bool {
     matches!(
@@ -351,3 +304,7 @@ mod tests {
         assert!(!is_supported_theme_file(Path::new("a.yaml")));
     }
 }
+
+#[cfg(test)]
+#[path = "registry_reload_tests.rs"]
+mod registry_reload_tests;

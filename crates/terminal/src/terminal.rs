@@ -188,66 +188,70 @@ fn serialize_term_for_recovery(
     max_lines: usize,
     from_line: usize,
 ) -> Option<String> {
+    serialize_term_for_recovery_counted(term, max_lines, from_line).0
+}
+
+fn serialize_term_for_recovery_counted(
+    term: &Term<GpuiEventProxy>,
+    max_lines: usize,
+    from_line: usize,
+) -> (Option<String>, usize) {
     let max_lines = normalize_recovery_scrollback_lines(max_lines);
     if max_lines == 0 || term.mode().contains(TermMode::ALT_SCREEN) {
-        return None;
+        return (None, 0);
     }
 
     let history_size = term.history_size();
     let screen_lines = term.screen_lines();
     let columns = term.columns();
-    let mut lines = Vec::new();
-    let mut current_line = String::new();
+    let total_lines = history_size + screen_lines;
+    let mut lines = Vec::with_capacity(max_lines.min(total_lines));
+    let mut visited = 0;
 
-    for line_idx in 0..(history_size + screen_lines) {
-        let grid_line = Line((line_idx as i32) - (history_size as i32));
-        let row = &term.grid()[grid_line];
-        let line_length = row.line_length();
-
-        if line_length.0 > 0 {
-            for cell in row[..line_length].iter() {
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-
-                current_line.push(cell.c);
-                if let Some(zerowidth) = cell.zerowidth() {
-                    current_line.extend(zerowidth.iter().copied());
-                }
+    // The normal snapshot needs only the tail. The legacy from_line offset is
+    // defined after wrap/artifact filtering, so preserve its forward path.
+    let tail_only = from_line == 0;
+    for offset in 0..total_lines {
+        let line_idx = if tail_only {
+            total_lines - 1 - offset
+        } else {
+            offset
+        };
+        visited += 1;
+        let row = &term.grid()[Line(line_idx as i32 - history_size as i32)];
+        if columns > 0 && row[Column(columns - 1)].flags.contains(Flags::WRAPLINE) {
+            continue;
+        }
+        let mut current_line = String::new();
+        for cell in row[..row.line_length()].iter() {
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            current_line.push(cell.c);
+            if let Some(zerowidth) = cell.zerowidth() {
+                current_line.extend(zerowidth.iter().copied());
             }
         }
-
-        let is_wrapline = columns > 0 && row[Column(columns - 1)].flags.contains(Flags::WRAPLINE);
-        if is_wrapline {
-            current_line.clear();
-            continue;
-        }
         if is_recovery_artifact_line(&current_line) {
-            current_line.clear();
             continue;
         }
-
         lines.push(current_line.trim_end_matches(' ').to_string());
-        current_line.clear();
+        if tail_only && lines.len() == max_lines {
+            break;
+        }
     }
-
-    if !current_line.is_empty() {
-        lines.push(current_line.trim_end_matches(' ').to_string());
-    }
-
-    // from_line 跳过：截断到"自 from_line 起"
-    if from_line > 0 && from_line < lines.len() {
+    if tail_only {
+        lines.reverse();
+    } else if from_line < lines.len() {
         lines = lines.split_off(from_line);
     }
-
     if lines.len() > max_lines {
         lines = lines.split_off(lines.len() - max_lines);
     }
-
-    sanitize_recovery_content(&lines.join("\r\n"))
+    (sanitize_recovery_content(&lines.join("\r\n")), visited)
 }
 
 fn replay_term_output(
@@ -2773,7 +2777,7 @@ impl Terminal {
 
     /// 返回尾部 `max_lines` 行的恢复内容
     /// （`since_last_write`：传入 `from_line` 起点可截断掉之前的行；
-    /// `from_line` 表示绝对行号，相对 history 起点为 0；超过总行数则返回空）
+    /// `from_line` 是过滤后行列表的起点；超出有效行数时沿用完整尾部快照。
     pub fn recovery_content(&self, max_lines: usize, from_line: usize) -> Option<String> {
         let term = self.term.lock();
         serialize_term_for_recovery(&term, max_lines, from_line)
@@ -3623,3 +3627,7 @@ impl Dimensions for TermDimensions {
         self.cols
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
