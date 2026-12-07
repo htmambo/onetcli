@@ -676,3 +676,38 @@
   - 高风险行为变更：`test-driven-development`
   - 前端设计：`ui-ux-pro-max`
 - 在回复中声明本次使用了哪些技能。
+
+- **标题**：PostgreSQL 结果上限必须保留晚到错误；驱动日志需要独立隐私门禁。
+- **触发信号**：将 `client.query()` 改成 `query_raw()` 后在 N+1 行直接丢弃流；或用户设置 `RUST_LOG=debug` 后日志出现 SQL 字面量。
+- **根因 / 约束**：丢弃 tokio-postgres RowStream 不保证中止服务器执行，且会失去剩余错误；依赖自身也会记录原始 SQL，应用层脱敏不足以覆盖。
+- **正确做法**：有界收集只转换/保留 N 行，继续 drain 并传播晚到错误；将内存界与服务端读取量区分。日志在 registry 全局增加不可由 RUST_LOG 覆盖的目标过滤，同时覆盖 tracing 与 log 桥接；保留应用的脱敏指纹日志。
+- **验证方式**：`cargo test -p db bounded_rows`；`cargo test -p main debug_output_omits_driver_sql`；前者必须覆盖上限后报错，后者覆盖日志桥接。
+- **适用范围**：`crates/db` 与 `main/src/omnihub_app/logging/`。
+
+- **标题**：同步分页的游标要绑定数据修订号，页预算要计入 JSON 序列化后的完整记录。
+- **触发信号**：多页读取期间有写入，同步静默漏项；或旧数据的 checksum/name 过大导致密文页预算失效。
+- **根因 / 约束**：仅 `(updated_at,id)` 不能固定跨请求快照；密文字节数不代表 HTTP 响应大小。
+- **正确做法**：读事务同时取修订号和数据，写入触发器更新修订号/配额计数；变更返回 409，客户端清空累计结果后有界重启；预算包含转义与所有 metadata，旧端超限明确 413。
+- **验证方式**：server resource_limits 测试、Web API 测试、`cargo test -p one-core cloud_sync::sync_server`。
+- **适用范围**：`sync_server` 及 Rust 同步客户端。
+
+- **标题**：后台 SQLite 池饱和不能使旧 UI 借用等待，失效 UI 连接也必须可恢复。
+- **触发信号**：后台任务占满连接后 UI 卡住；回滚失败后后续 UI 操作永久 unavailable。
+- **根因 / 约束**：有界池引入等待；单个 Option 无法区分借出与失效。
+- **正确做法**：全局初始化线程预留一条连接，区分 Ready/Leased/Invalid，失效关闭后重建；嵌套借用立即失败。后台最多三条，UI 预留不能消除 SQLite 本身 busy_timeout，新增 UI I/O 仍应后台化。
+- **验证方式**：`cargo test -p one-core storage::connection::pool_tests`，覆盖 authorizer 拒绝回滚、重建失败重试和后台饱和。
+- **适用范围**：`crates/core/src/storage`。
+
+- **标题**：私有临时目录必须在创建时显式设置权限，不依赖 TempDir 默认值。
+- **触发信号**：下载或解压安全测试发现目录权限为 0755，或者安全审查仅凭随机目录名认定其他用户不可访问。
+- **根因 / 约束**：本机 tempfile 默认目录权限实测为 0755；类型名与随机路径不构成访问控制。创建后 chmod 还会留下短暂窗口。
+- **正确做法**：Unix 使用 `tempfile::Builder::permissions` 在创建时设置 0700；解压到其 payload 子目录，保持外层保护不受包内目录权限影响。后台任务持有 TempDir 直到安装交接完成。
+- **验证方式**：更新下载、provider 下载和安装 staging 的权限与释放清理回归；`cargo test -p main`。
+- **适用范围**：更新、provider 安装及任何处理敏感或待执行文件的临时目录。
+
+- **标题**：Cargo 反复报告 sccache 权限失败时，检查 `.rustc_info.json` 是否缓存了旧的探测错误。
+- **触发信号**：`cargo build/run` 报 `sccache rustc -vV` 返回 EPERM，但手工执行同一命令成功，Cargo 重试时 sccache 请求计数不增加。
+- **根因 / 约束**：Cargo 会将编译器探测失败也写入 `target/.rustc_info.json`；权限问题消失后仍可复用失败结果。此时禁用 wrapper 虽可绕过，却没有修复旧探测缓存。
+- **正确做法**：先对照直接调用及缓存里的 success/stderr；确认是旧错误后将该单个文件移到 target/tmp 备份，再按原配置重试。诊断时可用 `CARGO_CACHE_RUSTC_INFO=0` 跳过缓存。不要因此清空全部 target 或删除 sccache 缓存。
+- **验证方式**：不设置 `RUSTC_WRAPPER` 覆盖值运行 `cargo build -p main`；新探测记录为 success=true，构建退出0。
+- **适用范围**：本机 Cargo/sccache 编译器探测失败，尤其从受限环境切回正常终端之后。

@@ -1,6 +1,6 @@
 # 项目深度审计整改与优化实施计划
 
-**Status**: 🔄 In progress (start: 2026-12-06)
+**Status**: 历史审计清单；2026-12-07 增量实施与验收以 [PROJECT_OPTIMIZATION_20261207_PLAN.md](PROJECT_OPTIMIZATION_20261207_PLAN.md) 为准。旧勾选不代表本轮现状。
 **Created**: 2026-12-06
 **Creator**: MCode
 **Baseline**: `a5f0793d0184ef9e3a1fff6731b5d4f9a51a4f1e`
@@ -50,7 +50,7 @@
 
 - [ ] 3.1 SQLite/MySQL/PostgreSQL 流式事务把进度 receiver 关闭视为取消并 ROLLBACK，传播 commit/rollback 错误。
 - [ ] 3.2 PostgreSQL 证书链、主机名、签名错误绝不无 TLS 重连；仅明确的不支持 TLS 兼容错误保留用户决策路径，自签 CA 配置继续可用。
-- [ ] 3.3 `max_rows=N` 统一定义为最多物化 N 行、最多读取 N+1 行并置 truncated；用户更小 LIMIT 优先，导出的 `None` 保持有意无界。
+- [ ] 3.3 `max_rows=N` 统一定义为最多物化 N 行并置 truncated；PostgreSQL 为保留晚到错误继续 drain，其他驱动按协议读取上限；用户更小 LIMIT 优先，导出的 `None` 保持有意无界。
 - [ ] 3.4 行数限制下沉驱动游标/读取循环；个别协议不能实现时记录等价降级，不允许静默退回完整物化后截断。
 - 验证：三驱动两条 INSERT 后 drop receiver 均零落库；伪 TLS 服务证明证书错误后不明文重连；CTE/SHOW/大 LIMIT 均遵守物化上限。
 
@@ -166,14 +166,14 @@
 - [x] 1.5 `secure_file.rs` 原子写 + 0600 + 权限收紧（auth.rs/app_settings.rs 已切换）。
 - 追踪项（审查建议落档）：① baseline stamping（新增迁移必须幂等或走 add_columns 的编写约束）；② 启动早期无并发写入不变量锚定；③ 恢复文档补全（Batch 9）；④ 备份耗时超阈值告警（可选）。
 - Batch 2：SFTP 两条流水线 `Result<Vec<u8>,String>` 错误传播 + producer 终止 + 最终字节数校验；`AtomicDownloadTarget` 同目录临时文件 + flush/sync + 原子 rename + 失败清理；`is_safe_local_child_name` 组件级路径校验 + 单测 + 下载入口/递归路径接入。2.2 固定 worker 重构未做（采用最小正确改造）。
-- Batch 3：三驱动流式事务 receiver 关闭即 ROLLBACK、commit/rollback 错误传播（含回归测试）；PostgreSQL `is_certificate_verification_error` 阻断明文重连（测试同步改名）。3.3/3.4 行数上限下沉未做。
+- Batch 3：三驱动流式事务 receiver 关闭即 ROLLBACK、commit/rollback 错误传播（含回归测试）；PostgreSQL `is_certificate_verification_error` 阻断明文重连（测试同步改名）。3.3/3.4 已由 2026-12-07 T3 下沉游标并限制物化；PG 继续 drain 保留晚到错误。
 - Batch 4：4.1 四处 `auto_learn_unknown_hosts: false` 完成。4.2/4.3 SessionPool 状态机重写完成（watch 共享结果 + generation 迟到保护 + P0 接管修复，External Review APPROVED）。
-- Batch 5：5.1 更新缺 SHA256 fail-closed（GitHub 与自定义渠道）+ `github_dialog_requires_sha256` 测试；locale 文案改阻止语义。5.2 签名清单属后续可配置项；5.3 远程桌面剪贴板偏好完成（默认 false + 双向门控 + 设置页 + 三语文案）。
+- Batch 5：5.1 更新缺 SHA256 fail-closed（GitHub 与自定义渠道）+ `github_dialog_requires_sha256` 测试；locale 文案改阻止语义。5.2 已由 2026-12-07 T5 实现 Ed25519 清单、编译期信任根和发布工具，生产公钥部署仍待运维；5.3 远程桌面剪贴板偏好完成（默认 false + 双向门控 + 设置页 + 三语文案）。
 
-### 待办（剩余批次）
+### 2026-12-07 接续状态
 
-- Batch 7/8：同步服务与本地资源治理、桌面端数据放大（数据库、UI、同步服务性能优化）。
-- Batch 9：依赖与文档收尾、全量验证（含 clippy 基线统一重生成）、归档交付。
+- Batch 7/8：已由新计划 T1–T4 实施分页/配额、后台 I/O、有界池、共享行快照、终端尾行读取和主题去抖，最终验证见新交付报告。
+- Batch 9：由 T6 接续依赖、文档和门禁；保留历史 clippy 基线，仅修新增告警，不用整体重生成掩盖本次问题。
 
 ### ✅ Batch 6：同步协议与账号安全（完成，External Review 2 轮通过）
 
@@ -184,3 +184,8 @@
 - [x] External Review Round 1 NEEDS_CHANGES → 修复 3 项 P1（下载错误一律抑制上传；水位在下载解析成功即推进，上传序列号恒大于云端；迁移上传 apply 后重建 bundle）+ 2 项 P2（strict_https toggle-on 回溯校验已存 URL 并反馈；回环判定收紧为精确 `localhost` + IP 字面量 + IPv4-mapped）+ P3（水位解析告警、not-found 改 `Ok(None)` 消除首同步伪错误、master key 提出候选循环、迁移开关 visible_when 收窄 gist/webdav）。新增 3 个负向/回归测试。
 - 验证：one-core 278 项（+3）、main 117 项、blob_vault_driver 9 项、web vitest 13 项、server node 15 项、`npm run check`、`cargo fmt`、双 crate clippy 差异门禁全绿。
 - 跟进项（审查建议落档，非阻塞）：① vault 层 not-found 改结构化变体（消除 `"404"` 子串误判风险）；② 空/损坏 blob 永久抑制上传缺"重置云端"用户出口；③ KV 写失败环境序列号可能回退（仅 KV 损坏可触发）；④ 运行时 strict HTTPS 拦截（有意不做，配置期强制 + 反馈已足够当前威胁模型）。
+
+
+## 2026-12-07 后续实施接续
+
+Batch 7/8/9 与发布签名能力由 [PROJECT_OPTIMIZATION_20261207_PLAN.md](PROJECT_OPTIMIZATION_20261207_PLAN.md) 接续。该计划记录当前实现、独立审查修正、验证与明确延期项；本文件早期勾选状态不作为最新完成度依据。真实服务器/三平台GUI/生产签名根部署仍需对应环境验收。

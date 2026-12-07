@@ -1,8 +1,10 @@
 # 任务索引
 
+- ✅ [2026-12-07 性能、安全与资源治理](Active/PROJECT_OPTIMIZATION_20261207_PLAN.md) — 本轮代码、独立复审与自动验证完成：Rust 1986项通过，server 26项、Web 16项通过；[交付报告与分批提交记录](Active/PROJECT_OPTIMIZATION_20261207_REPORT.md)。用户已授权七批提交及推送；保留 Active 跟踪生产签名配置、GUI／数据库实机采样和三平台安装验收。
+
 ## 活跃任务 (Active)
 
-- 🔄 [项目深度审计整改与优化实施计划](Active/PROJECT_AUDIT_REMEDIATION_PLAN.md) - 开始于 2026-12-06（工程护栏 → 数据完整性 → 安全与并发 → 性能 → 工程治理；实施中）
+- 📋 [项目深度审计整改与优化实施计划](Active/PROJECT_AUDIT_REMEDIATION_PLAN.md) - 2026-12-06历史审计清单；2026-12-07增量实施与验收以本轮交付报告为准，旧勾选不代表现状。
 
 ## 已完成任务 (Archive)
 
