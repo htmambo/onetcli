@@ -138,6 +138,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check file lines (soft limit 4000, plus per-file overrides)
         run: |
+          python3 scripts/test_check_file_lines.py
           bash scripts/check-file-lines.sh
         env:
           # 已有 ≥ 4000 行巨文件允许通过；新增 / 修改若超过 soft limit 仍应报错。
