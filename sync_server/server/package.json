@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@fastify/cors": "^11.1.0",
+    "@fastify/helmet": "^13.2.1",
     "@fastify/static": "^11.0.0",
     "better-sqlite3": "^12.4.1",
     "dotenv": "^17.2.3",

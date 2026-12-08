@@ -1593,6 +1593,75 @@ impl Terminal {
         })
     }
 
+    /// 桥接 std::sync::mpsc 的 PTY 主机事件通道到 async 任务。
+    ///
+    /// `std::sync::mpsc::Receiver::recv()` 是无限期阻塞调用，禁止直接出现在
+    /// async 任务体内（会冻结前台执行器）。此处用一条专用泵线程把同步通道
+    /// 转发回 tokio 无界通道。终止链路：生产端全部释放 → `recv()` 返回 `Err`
+    /// → 泵线程退出；若 async 消费端先被释放，则经 bridge send 失败退出，
+    /// `host_event_rx` 随之释放、生产端感知断连。
+    /// 注意：调用端任务以 `.detach()` 运行，本身不可被外部取消。
+    #[cfg(unix)]
+    fn spawn_host_event_pump(
+        host_event_rx: std::sync::mpsc::Receiver<LocalPtyHostEvent>,
+        term: Arc<FairMutex<Term<GpuiEventProxy>>>,
+        host_event_tx: UnboundedSender<TerminalEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let (bridge_tx, mut bridge_rx) =
+            unbounded_channel::<LocalPtyHostEvent>();
+        let pump = std::thread::Builder::new()
+            .name("host-event-pump".into())
+            .spawn(move || {
+                loop {
+                    let event = match host_event_rx.recv() {
+                        Ok(event) => event,
+                        Err(_) => {
+                            // 生产端已全部释放：正常关闭
+                            tracing::debug!(
+                                "host-event-pump: 主机事件通道已关闭，泵线程正常退出"
+                            );
+                            return;
+                        }
+                    };
+                    if bridge_tx.send(event).is_err() {
+                        // async 消费端已释放（executor 关闭或任务被 drop）
+                        tracing::debug!(
+                            "host-event-pump: async 消费端已断开，泵线程退出"
+                        );
+                        return;
+                    }
+                }
+            });
+        if let Err(err) = pump {
+            // 线程创建失败（资源耗尽等罕见场景）：不 panic 崩溃 UI。
+            // 失败的 spawn 会 drop 闭包，host_event_rx / bridge_tx 随之释放，
+            // 生产端下次 send 即感知断连，链路自然收敛。
+            tracing::error!("failed to spawn host-event-pump thread: {err}");
+            return;
+        }
+
+        cx.spawn(async move |_, _cx| {
+            while let Some(event) = bridge_rx.recv().await {
+                match event {
+                    LocalPtyHostEvent::Output { data, .. } => {
+                        replay_term_output(&term, &data, Some(&host_event_tx));
+                        let _ = host_event_tx.send(TerminalEvent::Wakeup);
+                    }
+                    LocalPtyHostEvent::Exited { exit_code, .. } => {
+                        let _ = host_event_tx.send(TerminalEvent::ChildExit(exit_code));
+                    }
+                    LocalPtyHostEvent::Error { message, .. } => {
+                        tracing::error!("hosted local PTY error: {message}");
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach();
+    }
+
     #[cfg(unix)]
     fn new_local_hosted(
         config: LocalConfig,
@@ -1621,34 +1690,13 @@ impl Terminal {
         let (session_id, child_pid) = client
             .spawn_sync(config.clone(), size)
             .context(t!("LocalPtyHost.hosted_spawn_failed"))?;
-        let (request_tx, mut host_event_rx) = client.split();
+        let (request_tx, host_event_rx) = client.split();
 
         let writeback_tx: UnboundedSender<crate::local_pty_protocol::LocalPtyHostRequest> =
             request_tx.clone();
         event_proxy.set_hosted_write_back(writeback_tx, session_id.clone());
 
-        let term_for_host = term.clone();
-        let host_event_tx = event_tx.clone();
-        cx.spawn(async move |_, cx| {
-            while let Some(event) = host_event_rx.recv().await {
-                match event {
-                    LocalPtyHostEvent::Output { data, .. } => {
-                        replay_term_output(&term_for_host, &data, Some(&host_event_tx));
-                        let _ = host_event_tx.send(TerminalEvent::Wakeup);
-                    }
-                    LocalPtyHostEvent::Exited { exit_code, .. } => {
-                        let _ = host_event_tx.send(TerminalEvent::ChildExit(exit_code));
-                    }
-                    LocalPtyHostEvent::Error { message, .. } => {
-                        tracing::error!("hosted local PTY error: {message}");
-                    }
-                    _ => {}
-                }
-            }
-            cx.background_executor().spawn(async move {}).detach();
-            Ok::<_, anyhow::Error>(())
-        })
-        .detach();
+        Self::spawn_host_event_pump(host_event_rx, term.clone(), event_tx.clone(), cx);
 
         let local_backend = LocalPtyClientBackend::new(request_tx, session_id.clone(), child_pid);
         let local_shell_pid = local_backend.child_pid();
@@ -1718,34 +1766,13 @@ impl Terminal {
         let child_pid = client
             .attach_sync(session_id.clone(), size)
             .context(t!("LocalPtyHost.hosted_attach_failed"))?;
-        let (request_tx, mut host_event_rx) = client.split();
+        let (request_tx, host_event_rx) = client.split();
 
         let writeback_tx: UnboundedSender<crate::local_pty_protocol::LocalPtyHostRequest> =
             request_tx.clone();
         event_proxy.set_hosted_write_back(writeback_tx, session_id.clone());
 
-        let term_for_host = term.clone();
-        let host_event_tx = event_tx.clone();
-        cx.spawn(async move |_, cx| {
-            while let Some(event) = host_event_rx.recv().await {
-                match event {
-                    LocalPtyHostEvent::Output { data, .. } => {
-                        replay_term_output(&term_for_host, &data, Some(&host_event_tx));
-                        let _ = host_event_tx.send(TerminalEvent::Wakeup);
-                    }
-                    LocalPtyHostEvent::Exited { exit_code, .. } => {
-                        let _ = host_event_tx.send(TerminalEvent::ChildExit(exit_code));
-                    }
-                    LocalPtyHostEvent::Error { message, .. } => {
-                        tracing::error!("hosted local PTY error: {message}");
-                    }
-                    _ => {}
-                }
-            }
-            cx.background_executor().spawn(async move {}).detach();
-            Ok::<_, anyhow::Error>(())
-        })
-        .detach();
+        Self::spawn_host_event_pump(host_event_rx, term.clone(), event_tx.clone(), cx);
 
         let local_backend = LocalPtyClientBackend::new(request_tx, session_id.clone(), child_pid);
         let local_shell_pid = local_backend.child_pid();

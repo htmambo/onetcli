@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rust_i18n::t;
 use tokio::sync::{Mutex, mpsc};
+use std::sync::mpsc as std_mpsc;
 
 use crate::local_pty_protocol::{
     LocalPtyHostEvent, LocalPtyHostRequest, LocalPtySessionId, local_pty_endpoint,
@@ -17,7 +18,7 @@ use crate::{TerminalBackend, TerminalCloseMode, TerminalSize};
 /// 本地 PTY host client：管理到 host 子进程的连接，并为 UI 侧暴露 `TerminalBackend`。
 pub struct LocalPtyClient {
     request_tx: mpsc::UnboundedSender<LocalPtyHostRequest>,
-    event_rx: mpsc::UnboundedReceiver<LocalPtyHostEvent>,
+    event_rx: std_mpsc::Receiver<LocalPtyHostEvent>,
     _io_handle: std::thread::JoinHandle<()>,
 }
 
@@ -26,7 +27,7 @@ impl LocalPtyClient {
     pub fn connect() -> Result<Self> {
         ensure_host_running()?;
         let stream = connect_with_retry()?;
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<LocalPtyHostEvent>();
+        let (event_tx, event_rx) = std_mpsc::channel::<LocalPtyHostEvent>();
         let (request_tx, mut request_rx) = mpsc::unbounded_channel::<LocalPtyHostRequest>();
 
         let read_stream = stream
@@ -80,16 +81,10 @@ impl LocalPtyClient {
         })
     }
 
-    /// 消费下一个 host 事件（阻塞）。
+    /// 消费下一个 host 事件（阻塞等待最多 timeout）。
+    /// 使用 std::sync::mpsc::Receiver::recv_timeout 避免自旋轮询开销。
     pub fn recv_event(&mut self, timeout: Duration) -> Option<LocalPtyHostEvent> {
-        let start = std::time::Instant::now();
-        while start.elapsed() < timeout {
-            if let Ok(event) = self.event_rx.try_recv() {
-                return Some(event);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        None
+        self.event_rx.recv_timeout(timeout).ok()
     }
 
     /// 同步发起 Spawn 并等待响应，返回 session_id 和 child_pid。
@@ -146,7 +141,7 @@ impl LocalPtyClient {
         self,
     ) -> (
         mpsc::UnboundedSender<LocalPtyHostRequest>,
-        mpsc::UnboundedReceiver<LocalPtyHostEvent>,
+        std_mpsc::Receiver<LocalPtyHostEvent>,
     ) {
         (self.request_tx, self.event_rx)
     }

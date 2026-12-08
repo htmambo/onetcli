@@ -36,7 +36,7 @@ test("refresh keeps the original session when its replacement cannot be written"
 
   raw.exec("DROP TRIGGER reject_session_insert");
   const refreshed = auth.refresh(session.refreshToken);
-  assert.equal(refreshed.token, refreshed.refreshToken);
+  assert.notEqual(refreshed.token, refreshed.refreshToken);
   assert.equal(refreshed.user.id, session.user.id);
   assert.equal(auth.authenticateBearerToken(session.token), null);
   assert.throws(() => auth.refresh(session.refreshToken), /刷新令牌无效/);

@@ -236,7 +236,10 @@ const VERIFICATION_V3_PREFIX: &str = "V3:";
 ///
 /// 使用 SHA-256 派生密钥，与前端 syncCrypto.ts 的 verifySyncMasterKey V1 逻辑一致。
 /// 格式：base64(nonce(12) + ciphertext)
-pub fn generate_key_verification_v1(master_key: &str) -> String {
+/// 已废弃：V1 KDF 使用单次 SHA-256 + 硬编码静态盐（无拉伸因子）。
+/// 生产写入路径已全面迁移到 V3，唯一调用方是本文件内的 V1 兼容性测试。
+#[cfg(test)]
+fn generate_key_verification_v1(master_key: &str) -> String {
     let key = derive_key(master_key);
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
 

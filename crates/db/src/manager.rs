@@ -344,7 +344,8 @@ pub struct ConnectionManager {
     /// Maximum connection lifetime (default: 30 minutes)
     max_lifetime: Duration,
     /// Session counter for generating unique IDs
-    session_counter: Arc<tokio::sync::Mutex<u64>>,
+    /// 单调递增计数，Relaxed 即可（仅用于生成唯一 ID，不参与控制流）。
+    session_counter: Arc<AtomicU64>,
     /// **可观测性**（Round 28）：verify 失败累计计数。
     /// 释放流程（`release_session_internal` Phase 3）的 verify_and_sync_database
     /// 失败时递增。可通过 [`verify_failure_count`](Self::verify_failure_count)
@@ -370,7 +371,7 @@ impl ConnectionManager {
             physical_open_locks: Arc::new(AsyncMutex::new(HashMap::new())),
             idle_timeout: Duration::from_secs(300), // 5 minutes
             max_lifetime: Duration::from_secs(1800), // 30 minutes
-            session_counter: Arc::new(tokio::sync::Mutex::new(0)),
+            session_counter: Arc::new(AtomicU64::new(0)),
             verify_failure_count: Arc::new(AtomicU64::new(0)),
             leaked_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
@@ -382,7 +383,7 @@ impl ConnectionManager {
             physical_open_locks: Arc::new(AsyncMutex::new(HashMap::new())),
             idle_timeout,
             max_lifetime,
-            session_counter: Arc::new(tokio::sync::Mutex::new(0)),
+            session_counter: Arc::new(AtomicU64::new(0)),
             verify_failure_count: Arc::new(AtomicU64::new(0)),
             leaked_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
@@ -480,10 +481,9 @@ impl ConnectionManager {
     }
 
     /// Generate unique session ID
-    async fn generate_session_id(&self, config_id: &str) -> String {
-        let mut counter = self.session_counter.lock().await;
-        *counter += 1;
-        format!("{}:session:{}", config_id, *counter)
+    fn generate_session_id(&self, config_id: &str) -> String {
+        let next = self.session_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{}:session:{}", config_id, next)
     }
 
     /// Create a new connection session
@@ -511,7 +511,7 @@ impl ConnectionManager {
             return Ok(session_id);
         }
 
-        let session_id = self.generate_session_id(&config_id).await;
+        let session_id = self.generate_session_id(&config_id);
 
         // Create new connection (slow path: outside any global lock)
         let connection = plugin.create_connection(config.clone()).await?;

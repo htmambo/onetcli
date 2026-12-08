@@ -1,3 +1,4 @@
+import helmet from "@fastify/helmet";
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
 import Fastify from "fastify";
@@ -113,10 +114,15 @@ export function createApp() {
   app.decorate("authService", authService);
 
   app.register(cors, {
+
     origin: Array.from(new Set([env.webOrigin, env.webDevOrigin])),
     methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
     credentials: false,
   });
+
+  // HTTP 安全头：防止点击劫持、MIME 嗅探等。contentSecurityPolicy 保守关闭，
+  // 避免破坏 Vite 开发中间件和已有静态资源引用；后续按需启用严格 CSP。
+  app.register(helmet, { contentSecurityPolicy: false });
 
   app.register(authPlugin);
   registerHealthRoutes(app);

@@ -1476,7 +1476,7 @@ impl EditTableDelegate for EditorTableDelegate {
             .column_meta
             .get(real_ix)
             .map(|meta| {
-                let mut text = meta.data_type.to_lowercase().clone();
+                let mut text = meta.data_type.to_lowercase();
                 if let Some(comment) = &meta.comment {
                     if !comment.is_empty() {
                         text.push('\n');

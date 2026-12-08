@@ -14,6 +14,7 @@ export interface SessionRecord {
   id: string;
   user_id: string;
   token_hash: string;
+  refresh_token_hash: string | null;
   expires_at: string;
   created_at: string;
   last_used_at: string;

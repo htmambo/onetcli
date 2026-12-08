@@ -16,7 +16,7 @@ futures.workspace = true
 smol.workspace = true
 gpui.workspace = true
 db.workspace = true
-ferrum-flow.workspace = true
+# ferrum-flow 已移除（零引用死依赖，供应链风险）
 gpui-component = { workspace = true }
 one-ui.workspace = true
 one-core.workspace = true

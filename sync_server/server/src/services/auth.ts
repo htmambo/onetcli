@@ -129,7 +129,7 @@ export class AuthService {
   refresh(refreshToken: string): AuthSessionPayload {
     this.pruneExpiredSessions();
     const credentials = this.newSessionCredentials();
-    const user = this.database.rotateSession(sha256(refreshToken), sha256(credentials.token), credentials.expiresAt);
+    const user = this.database.rotateSession(sha256(refreshToken), sha256(credentials.token), credentials.expiresAt, sha256(credentials.refreshToken));
     if (!user) throw new Error("刷新令牌无效");
     return { ...credentials, user };
   }
@@ -138,13 +138,15 @@ export class AuthService {
     const credentials = this.newSessionCredentials();
     const user = this.database.createSessionForVerifiedUser(
       verified.id, verified.password_hash, sha256(credentials.token), credentials.expiresAt, recordLogin,
+      sha256(credentials.refreshToken),
     );
     return user ? { ...credentials, user } : null;
   }
 
   private newSessionCredentials(): Omit<AuthSessionPayload, "user"> {
     const token = createOpaqueToken();
-    return { token, refreshToken: token, expiresAt: plusHoursIso(this.sessionTtlHours) };
+    const refreshToken = createOpaqueToken();
+    return { token, refreshToken, expiresAt: plusHoursIso(this.sessionTtlHours) };
   }
 
   private pruneExpiredSessions() {

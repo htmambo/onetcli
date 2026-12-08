@@ -9,6 +9,9 @@
 
 ## 已完成任务 (Archive)
 
+### 2026-12
+- ✅ [安全/性能/构建优化第一批（security-perf-batch1）](Archive/2026-12/SECURITY_PERF_BATCH1_PLAN.md) - 完成于 2026-12-08（10 个子任务全部完成：S-1 access/refresh token 分离 + DB 迁移、S-2 删除 ferrum-flow 死依赖、S-3 发布签名密钥警告、S-4p generate_key_verification_v1 cfg(test) 门控、S-5 @fastify/helmet 注册、P-2 PTY 通道泵线程桥接（REJECTED→APPROVED）、P-3 render 路径 clone 消除、P-7 AtomicU64 session counter、B-3 workspace 版本对齐、B-4 toolchain 记录回退原因；cargo build/test + npm test 32/32 通过；两轮外部 review APPROVED）
+
 ### 2026-11
 - ✅ [第二轮性能优化：SFTP 上传流水线并发提升](Archive/2026-11/PERF_SFTP_UPLOAD_PIPELINE_ROUND2_PLAN.md) - 完成于 2026-11-24（核对依赖源码确认 russh-sftp 2.3.0 的 `File::write_all` 已内建写流水线：`write_nowait` + 按序 ack 队列，默认在途仅 8；本批通过 `SftpSession::new_with_config` 把 `max_concurrent_writes` 提升到 32（共享/独占两处会话创建），不自研写流水线、不改包大小与超时；单文件与目录上传同时受益；sftp 13 单测通过，`cargo check -p main` 通过，fmt 干净，改动行 clippy 零新增；外部评审因 API 429 配额未能执行；需真实服务器做吞吐回归；**未提交，待用户明确指令**）
 - ✅ [第二轮性能优化：Redis Pub/Sub 消息消费合并通知](Archive/2026-11/PERF_REDIS_PUBSUB_BATCH_ROUND2_PLAN.md) - 完成于 2026-11-24（消费循环由「每条消息一次实体更新 + notify」改为先 `recv().await` 再 `try_recv()` 抽取同批已到达消息，最多 512 条/次，合并为一次 UI 更新；缓冲追加与裁剪抽成纯函数 `append_received_messages`，新增顺序/上限/空批次单测；redis_view 39 单测通过，`cargo check -p main` 通过，fmt 干净，改动文件 clippy 零新增；外部评审因 API 429 配额未能执行；GUI 手工回归与高频吞吐采样待补；**未提交，待用户明确指令**）

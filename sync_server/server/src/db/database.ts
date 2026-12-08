@@ -138,13 +138,14 @@ export class DatabaseClient {
 
   createSessionForVerifiedUser(
     userId: string, verifiedPasswordHash: string, tokenHash: string, expiresAt: string, recordLogin = false,
+    refreshTokenHash?: string,
   ): PublicUser | null {
     return this.db.transaction(() => {
       const user = this.db.prepare("SELECT * FROM users WHERE id = ? AND status = 'active' AND password_hash = ?")
         .get(userId, verifiedPasswordHash) as UserRecord | undefined;
       if (!user) return null;
 
-      this.insertSession(userId, tokenHash, expiresAt);
+      this.insertSession(userId, tokenHash, expiresAt, refreshTokenHash ?? null);
       if (recordLogin) {
         const now = nowIso();
         this.db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userId);
@@ -153,27 +154,31 @@ export class DatabaseClient {
     }).immediate();
   }
 
-  rotateSession(currentTokenHash: string, tokenHash: string, expiresAt: string): PublicUser | null {
+  rotateSession(currentRefreshTokenHash: string, tokenHash: string, expiresAt: string, newRefreshTokenHash?: string): PublicUser | null {
     return this.db.transaction(() => {
-      const current = this.findSessionWithUserByTokenHash(currentTokenHash);
+      // 兼容旧 session（refresh_token_hash 为 NULL）：先按 refresh_token_hash 查找，
+      // 再按 token_hash 回退，确保已有 session 在迁移后仍可刷新一次。
+      let current = this.findSessionWithUserByRefreshTokenHash(currentRefreshTokenHash)
+        ?? this.findSessionWithUserByTokenHash(currentRefreshTokenHash);
       if (!current) return null;
       if (current.user.status !== "active" || current.session.expires_at <= nowIso()) {
-        this.deleteSession(currentTokenHash);
+        this.deleteSession(current.session.token_hash);
         return null;
       }
 
-      this.deleteSession(currentTokenHash);
-      this.insertSession(current.user.id, tokenHash, expiresAt);
+      this.deleteSession(current.session.token_hash);
+      this.insertSession(current.user.id, tokenHash, expiresAt, newRefreshTokenHash ?? null);
       return toPublicUser(current.user);
     }).immediate();
   }
 
-  private insertSession(userId: string, tokenHash: string, expiresAt: string) {
+  private insertSession(userId: string, tokenHash: string, expiresAt: string, refreshTokenHash: string | null) {
     const now = nowIso();
     const session: SessionRecord = {
       id: createId(),
       user_id: userId,
       token_hash: tokenHash,
+      refresh_token_hash: refreshTokenHash,
       expires_at: expiresAt,
       created_at: now,
       last_used_at: now,
@@ -182,8 +187,8 @@ export class DatabaseClient {
     this.db
       .prepare(
         `
-        INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, created_at, last_used_at)
-        VALUES (@id, @user_id, @token_hash, @expires_at, @created_at, @last_used_at)
+        INSERT INTO auth_sessions (id, user_id, token_hash, refresh_token_hash, expires_at, created_at, last_used_at)
+        VALUES (@id, @user_id, @token_hash, @refresh_token_hash, @expires_at, @created_at, @last_used_at)
       `,
       )
       .run(session);
@@ -226,6 +231,64 @@ export class DatabaseClient {
         id: row.s_id,
         user_id: row.s_user_id,
         token_hash: row.s_token_hash,
+        refresh_token_hash: row.s_refresh_token_hash ?? null,
+        expires_at: row.s_expires_at,
+        created_at: row.s_created_at,
+        last_used_at: row.s_last_used_at,
+      },
+      user: {
+        id: row.u_id,
+        email: row.u_email,
+        nickname: row.u_nickname,
+        password_hash: row.u_password_hash,
+        role: row.u_role as UserRole,
+        status: row.u_status as UserStatus,
+        created_at: row.u_created_at,
+        updated_at: row.u_updated_at,
+        last_login_at: row.u_last_login_at ?? null,
+      },
+    };
+  }
+
+  findSessionWithUserByRefreshTokenHash(refreshTokenHash: string): { session: SessionRecord; user: UserRecord } | null {
+    const row =
+      (this.db
+        .prepare(
+          `
+          SELECT
+            s.id as s_id,
+            s.user_id as s_user_id,
+            s.token_hash as s_token_hash,
+            s.refresh_token_hash as s_refresh_token_hash,
+            s.expires_at as s_expires_at,
+            s.created_at as s_created_at,
+            s.last_used_at as s_last_used_at,
+            u.id as u_id,
+            u.email as u_email,
+            u.nickname as u_nickname,
+            u.password_hash as u_password_hash,
+            u.role as u_role,
+            u.status as u_status,
+            u.created_at as u_created_at,
+            u.updated_at as u_updated_at,
+            u.last_login_at as u_last_login_at
+          FROM auth_sessions s
+          JOIN users u ON u.id = s.user_id
+          WHERE s.refresh_token_hash = ?
+        `,
+        )
+        .get(refreshTokenHash) as Record<string, string> | undefined) ?? null;
+
+    if (!row) {
+      return null;
+    }
+
+    return {
+      session: {
+        id: row.s_id,
+        user_id: row.s_user_id,
+        token_hash: row.s_token_hash,
+        refresh_token_hash: row.s_refresh_token_hash ?? null,
         expires_at: row.s_expires_at,
         created_at: row.s_created_at,
         last_used_at: row.s_last_used_at,
