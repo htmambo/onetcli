@@ -1,13 +1,23 @@
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
+use remote_desktop::{
+    PROVIDER_MANIFEST_FILE, RemoteDesktopProtocol, RemoteDesktopProviderManifest,
+};
 use rust_i18n::t;
 
-use remote_desktop::PROVIDER_MANIFEST_FILE;
+use crate::update::extract::{ExtractionLimits, extract_archive_with_limits, private_temp_dir};
+use crate::update::util::parse_version;
 
-static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+const PROVIDER_LIMITS: ExtractionLimits = ExtractionLimits {
+    entry_bytes: 256 * 1024 * 1024,
+    total_bytes: 512 * 1024 * 1024,
+    entries: 4096,
+};
+const MAX_PROVIDER_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 /// 用户级远程桌面插件目录，必须与 remote_desktop crate 的默认目录保持一致。
 pub(crate) fn default_providers_root() -> anyhow::Result<PathBuf> {
@@ -16,114 +26,144 @@ pub(crate) fn default_providers_root() -> anyhow::Result<PathBuf> {
         .join("remote_desktop_providers"))
 }
 
-/// 从 tar.gz 包安装远程桌面插件，返回安装目录。
-/// 失败时自动回滚已存在的旧版本，保证不会出现半安装状态。
 pub(crate) fn install_provider_from_archive(
     archive: &Path,
     providers_root: &Path,
+    protocol: RemoteDesktopProtocol,
+    version: &str,
 ) -> anyhow::Result<PathBuf> {
-    let staging = make_staging_dir()?;
-    let result = install_from_staging(archive, &staging, providers_root);
-    let _ = std::fs::remove_dir_all(&staging);
-    result
+    let staging = private_temp_dir("omnihub-provider-extract-", None).with_context(|| {
+        t!(
+            "RemoteDesktopInstall.create_staging_dir_failed",
+            path = std::env::temp_dir().display().to_string()
+        )
+        .to_string()
+    })?;
+    install_from_staging(
+        archive,
+        staging.path(),
+        providers_root,
+        protocol,
+        version,
+        PROVIDER_LIMITS,
+    )
 }
 
 fn install_from_staging(
     archive: &Path,
     staging: &Path,
     providers_root: &Path,
+    protocol: RemoteDesktopProtocol,
+    version: &str,
+    limits: ExtractionLimits,
 ) -> anyhow::Result<PathBuf> {
-    extract_archive(archive, staging)?;
-    let package_root = locate_package_root(staging)?;
-    let provider_id = read_provider_id(&package_root)?;
-    std::fs::create_dir_all(providers_root).with_context(|| {
+    let payload = staging.join("payload");
+    extract_archive_with_limits(archive, &payload, limits).with_context(|| {
+        t!(
+            "RemoteDesktopInstall.unpack_provider_archive_failed",
+            path = payload.display().to_string()
+        )
+        .to_string()
+    })?;
+    let package_root = locate_package_root(&payload)?;
+    validate_provider(&package_root, protocol, version)?;
+
+    fs::create_dir_all(providers_root).with_context(|| {
         t!(
             "RemoteDesktopInstall.create_provider_dir_failed",
             path = providers_root.display().to_string()
         )
         .to_string()
     })?;
+    let transaction = private_temp_dir(".omnihub-provider-install-", Some(providers_root))?;
+    let prepared = transaction.path().join("new");
+    copy_dir_recursive(&package_root, &prepared)?;
 
-    let target = providers_root.join(&provider_id);
-    let backup = backup_existing_target(providers_root, &provider_id, &target)?;
-    if let Err(error) = copy_dir_recursive(&package_root, &target) {
-        restore_failed_install(&target, backup.as_deref())?;
-        return Err(error);
-    }
-    match remote_desktop::RemoteDesktopProviderRegistry::load_provider_from_dir(&target) {
-        Ok(Some(_)) => {
-            remove_install_backup(backup.as_deref());
-            Ok(target)
-        }
-        Ok(None) => {
-            restore_failed_install(&target, backup.as_deref())?;
-            Err(anyhow!(
+    // Keep the lock file in place so concurrent processes lock the same file.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(providers_root.join(".install-lock"))?;
+    lock.lock()?;
+    let target = providers_root.join(protocol.provider_id());
+    replace_provider(&prepared, &target, transaction)?;
+    Ok(target)
+}
+
+fn replace_provider(
+    prepared: &Path,
+    target: &Path,
+    transaction: tempfile::TempDir,
+) -> anyhow::Result<()> {
+    let backup = transaction.path().join("previous");
+    let had_previous = match fs::symlink_metadata(target) {
+        Ok(_) => {
+            fs::rename(target, &backup).with_context(|| {
                 t!(
-                    "RemoteDesktopInstall.provider_manifest_missing",
+                    "RemoteDesktopInstall.backup_existing_provider_failed",
                     path = target.display().to_string()
                 )
                 .to_string()
-            ))
+            })?;
+            true
         }
-        Err(error) => {
-            restore_failed_install(&target, backup.as_deref())?;
-            Err(error)
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if let Err(error) = fs::rename(prepared, target) {
+        if had_previous {
+            if let Err(restore_error) = fs::rename(&backup, target) {
+                // Leave the backup available for recovery if the filesystem rejects the rollback.
+                let _ = transaction.keep();
+                return Err(anyhow!(
+                    "install failed: {error}; failed to restore provider from {}: {restore_error}",
+                    backup.display()
+                ));
+            }
         }
-    }
-}
-
-fn extract_archive(archive: &Path, staging: &Path) -> anyhow::Result<()> {
-    let file = std::fs::File::open(archive).with_context(|| {
-        t!(
-            "RemoteDesktopInstall.open_provider_archive_failed",
-            path = archive.display().to_string()
-        )
-        .to_string()
-    })?;
-    let decoder = flate2::read::GzDecoder::new(file);
-    let mut tar = tar::Archive::new(decoder);
-    for entry in tar
-        .entries()
-        .context(t!("RemoteDesktopInstall.read_tar_entries_failed").to_string())?
-    {
-        let mut entry =
-            entry.context(t!("RemoteDesktopInstall.read_tar_entries_failed").to_string())?;
-        validate_tar_entry(&entry)?;
-        let unpacked = entry.unpack_in(staging).with_context(|| {
-            t!(
-                "RemoteDesktopInstall.unpack_provider_archive_failed",
-                path = staging.display().to_string()
-            )
-            .to_string()
-        })?;
-        if !unpacked {
-            anyhow::bail!(t!("RemoteDesktopInstall.tar_entry_out_of_bounds").to_string());
-        }
+        return Err(error.into());
     }
     Ok(())
 }
 
-fn validate_tar_entry<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> anyhow::Result<()> {
-    let path = entry
-        .path()
-        .context(t!("RemoteDesktopInstall.read_tar_entry_path_failed").to_string())?;
-    if path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        anyhow::bail!(
+fn validate_provider(
+    package_root: &Path,
+    protocol: RemoteDesktopProtocol,
+    version: &str,
+) -> anyhow::Result<()> {
+    let path = package_root.join(PROVIDER_MANIFEST_FILE);
+    let mut content = Vec::new();
+    File::open(&path)?
+        .take(MAX_PROVIDER_MANIFEST_BYTES + 1)
+        .read_to_end(&mut content)?;
+    if content.len() as u64 > MAX_PROVIDER_MANIFEST_BYTES {
+        anyhow::bail!("provider manifest exceeds 2 MiB");
+    }
+    let manifest: RemoteDesktopProviderManifest =
+        serde_json::from_slice(&content).with_context(|| {
             t!(
-                "RemoteDesktopInstall.tar_entry_path_out_of_bounds",
+                "RemoteDesktopInstall.parse_provider_manifest_failed",
                 path = path.display().to_string()
             )
             .to_string()
+        })?;
+    manifest.validate()?;
+    if manifest.id != protocol.provider_id() || manifest.protocol != protocol {
+        anyhow::bail!(
+            "provider manifest does not match the selected id and protocol ({})",
+            protocol.provider_id()
         );
     }
-    let entry_type = entry.header().entry_type();
-    if entry_type.is_symlink() || entry_type.is_hard_link() {
+    let version =
+        parse_version(version).ok_or_else(|| anyhow!("invalid selected provider version"))?;
+    let manifest_version = semver::Version::parse(manifest.version.trim())
+        .map_err(|error| anyhow!("invalid provider manifest version: {error}"))?;
+    if manifest_version != version {
         anyhow::bail!(
-            t!(
-                "RemoteDesktopInstall.tar_entry_symlink_forbidden",
-                path = path.display().to_string()
-            )
-            .to_string()
+            "provider manifest version {} does not match the selected version {version}",
+            manifest.version
         );
     }
     Ok(())
@@ -161,89 +201,6 @@ fn locate_package_root(staging: &Path) -> anyhow::Result<PathBuf> {
 fn is_ignored_name(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     name == ".DS_Store" || name == "__MACOSX" || name.starts_with("._")
-}
-
-fn read_provider_id(package_root: &Path) -> anyhow::Result<String> {
-    let manifest_path = package_root.join(PROVIDER_MANIFEST_FILE);
-    let content = std::fs::read_to_string(&manifest_path).with_context(|| {
-        t!(
-            "RemoteDesktopInstall.read_provider_manifest_failed",
-            path = manifest_path.display().to_string()
-        )
-        .to_string()
-    })?;
-    let manifest: serde_json::Value = serde_json::from_str(&content).with_context(|| {
-        t!(
-            "RemoteDesktopInstall.parse_provider_manifest_failed",
-            path = manifest_path.display().to_string()
-        )
-        .to_string()
-    })?;
-    let id = manifest
-        .get("id")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            anyhow!(t!("RemoteDesktopInstall.provider_manifest_missing_id").to_string())
-        })?;
-    if id == "." || id == ".." || id.contains('/') || id.contains('\\') {
-        anyhow::bail!(
-            t!(
-                "RemoteDesktopInstall.provider_id_invalid",
-                id = id.to_string()
-            )
-            .to_string()
-        );
-    }
-    Ok(id.to_string())
-}
-
-fn backup_existing_target(
-    providers_root: &Path,
-    provider_id: &str,
-    target: &Path,
-) -> anyhow::Result<Option<PathBuf>> {
-    if !target.exists() {
-        return Ok(None);
-    }
-    let backup = make_backup_dir(providers_root, provider_id);
-    std::fs::rename(target, &backup).with_context(|| {
-        t!(
-            "RemoteDesktopInstall.backup_existing_provider_failed",
-            path = target.display().to_string()
-        )
-        .to_string()
-    })?;
-    Ok(Some(backup))
-}
-
-fn restore_failed_install(target: &Path, backup: Option<&Path>) -> anyhow::Result<()> {
-    let _ = std::fs::remove_dir_all(target);
-    if let Some(backup) = backup {
-        std::fs::rename(backup, target).with_context(|| {
-            t!(
-                "RemoteDesktopInstall.restore_old_provider_failed",
-                path = target.display().to_string()
-            )
-            .to_string()
-        })?;
-    }
-    Ok(())
-}
-
-fn remove_install_backup(backup: Option<&Path>) {
-    if let Some(backup) = backup {
-        if let Err(_error) = std::fs::remove_dir_all(backup) {
-            tracing::warn!(
-                "{}",
-                t!(
-                    "RemoteDesktopInstall.remove_install_backup_failed",
-                    path = backup.display().to_string()
-                )
-            );
-        }
-    }
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
@@ -295,39 +252,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn make_staging_dir() -> anyhow::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!(
-        "omnihub-rdp-install-{}-{}-{}",
-        std::process::id(),
-        unix_nanos(),
-        STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).with_context(|| {
-        t!(
-            "RemoteDesktopInstall.create_staging_dir_failed",
-            path = dir.display().to_string()
-        )
-        .to_string()
-    })?;
-    Ok(dir)
-}
-
-fn make_backup_dir(providers_root: &Path, provider_id: &str) -> PathBuf {
-    providers_root.join(format!(
-        ".{provider_id}.install-backup-{}-{}",
-        unix_nanos(),
-        STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
-fn unix_nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::io::Write;
 
@@ -339,7 +265,13 @@ mod tests {
         let archive = build_provider_archive(temp.path(), "vnc", Some(provider_json()));
         let providers_root = temp.path().join("providers");
 
-        let target = install_provider_from_archive(&archive, &providers_root).unwrap();
+        let target = install_provider_from_archive(
+            &archive,
+            &providers_root,
+            RemoteDesktopProtocol::Vnc,
+            "1.2.3",
+        )
+        .unwrap();
 
         assert!(target.join(PROVIDER_MANIFEST_FILE).exists());
         let loaded = remote_desktop::RemoteDesktopProviderRegistry::load_provider_from_dir(&target)
@@ -349,7 +281,13 @@ mod tests {
         assert_eq!("1.2.3", loaded.version);
 
         // 重复安装走替换路径，也应成功
-        let target = install_provider_from_archive(&archive, &providers_root).unwrap();
+        let target = install_provider_from_archive(
+            &archive,
+            &providers_root,
+            RemoteDesktopProtocol::Vnc,
+            "1.2.3",
+        )
+        .unwrap();
         assert!(target.join(PROVIDER_MANIFEST_FILE).exists());
         let loaded =
             remote_desktop::RemoteDesktopProviderRegistry::load_provider_from_dir(&target).unwrap();
@@ -362,7 +300,102 @@ mod tests {
         let archive = build_provider_archive(temp.path(), "vnc", None);
         let providers_root = temp.path().join("providers");
 
-        assert!(install_provider_from_archive(&archive, &providers_root).is_err());
+        assert!(
+            install_provider_from_archive(
+                &archive,
+                &providers_root,
+                RemoteDesktopProtocol::Vnc,
+                "1.2.3"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn install_provider_rejects_mismatched_package_and_preserves_files() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let providers_root = temp.path().join("providers");
+        let archive = build_provider_archive(temp.path(), "vnc", Some(provider_json()));
+        let target = install_provider_from_archive(
+            &archive,
+            &providers_root,
+            RemoteDesktopProtocol::Vnc,
+            "1.2.3",
+        )
+        .unwrap();
+        let helper = target.join("omnihub-vnc-helper");
+        std::fs::write(&helper, b"installed version").unwrap();
+
+        let manifests = [
+            provider_json().replace("1.2.3", "unknown"),
+            provider_json().replace("\"version\": \"1.2.3\"", "\"version\": \"v1.2.3\""),
+            provider_json().replace("1.2.3", "1.2.4"),
+            provider_json().replace(r#""id": "vnc""#, r#""id": "rdp""#),
+            provider_json().replace(r#""protocol": "vnc""#, r#""protocol": "rdp""#),
+        ];
+        for manifest in manifests {
+            let archive = build_provider_archive(temp.path(), "vnc", Some(&manifest));
+            assert!(
+                install_provider_from_archive(
+                    &archive,
+                    &providers_root,
+                    RemoteDesktopProtocol::Vnc,
+                    "1.2.3"
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&helper).unwrap(), b"installed version");
+        }
+        assert!(!providers_root.join("rdp").exists());
+    }
+
+    #[test]
+    fn replacement_failure_restores_provider_and_removes_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("vnc");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("helper"), b"installed version").unwrap();
+        let transaction = private_temp_dir("provider-transaction-", Some(temp.path())).unwrap();
+        let transaction_path = transaction.path().to_owned();
+        let prepared = transaction_path.join("unavailable");
+
+        assert!(replace_provider(&prepared, &target, transaction).is_err());
+        assert_eq!(
+            fs::read(target.join("helper")).unwrap(),
+            b"installed version"
+        );
+        assert!(!transaction_path.exists());
+    }
+
+    #[test]
+    fn provider_zip_installs_from_the_archive_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("provider.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+        zip.start_file(PROVIDER_MANIFEST_FILE, options).unwrap();
+        zip.write_all(provider_json().as_bytes()).unwrap();
+        zip.start_file("omnihub-vnc-helper", options).unwrap();
+        zip.write_all(b"helper").unwrap();
+        zip.finish().unwrap();
+
+        let target = install_provider_from_archive(
+            &archive,
+            &temp.path().join("providers"),
+            RemoteDesktopProtocol::Vnc,
+            "v1.2.3",
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(target.join("omnihub-vnc-helper")).unwrap(),
+            b"helper"
+        );
+        let entries = fs::read_dir(target.parent().unwrap()).unwrap().count();
+        assert_eq!(
+            entries, 2,
+            "only the installed provider and the lock should remain"
+        );
     }
 
     fn provider_json() -> &'static str {

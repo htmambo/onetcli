@@ -11,7 +11,8 @@
         </div>
         <button
           class="ghost-button rounded-2xl px-4 py-3 text-sm font-medium"
-          @click="loadItems"
+          :disabled="loading"
+          @click="loadItems()"
         >
           刷新列表
         </button>
@@ -23,7 +24,7 @@
         <div>
           <p class="text-xs uppercase tracking-[0.28em] text-[var(--muted)]">同步项列表</p>
           <h3 class="mt-2 text-xl font-semibold text-[var(--text)]">
-            共 {{ filteredItems.length }} 条记录
+            共 {{ filteredCount }} 条记录
           </h3>
           <p class="mt-2 text-sm leading-6 text-[var(--muted)]">
             密钥版本表示这条记录使用第几代同步密钥加密；记录版本表示这条记录内容已经更新到第几版。
@@ -40,11 +41,10 @@
       <p v-if="errorMessage" class="feedback-danger mt-5 rounded-2xl px-4 py-3 text-sm">
         {{ errorMessage }}
       </p>
-      <div v-else-if="loading" class="mt-6 text-sm text-[var(--muted)]">读取中...</div>
-      <div v-else-if="items.length === 0" class="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 text-sm text-[var(--muted)]">
-        当前没有同步数据。
-      </div>
-      <div v-else class="mt-6 space-y-6">
+      <div class="mt-6 space-y-6">
+        <p v-if="pageNotice" class="feedback-warning rounded-2xl px-4 py-3 text-sm" role="status">
+          {{ pageNotice }}
+        </p>
         <p v-if="actionMessage" class="feedback-success rounded-2xl px-4 py-3 text-sm">
           {{ actionMessage }}
         </p>
@@ -98,11 +98,11 @@
             </div>
 
             <div class="flex flex-wrap gap-3 text-sm text-[var(--muted)]">
-              <span class="status-neutral rounded-full px-3 py-2">共 {{ items.length }} 条</span>
+              <span class="status-neutral rounded-full px-3 py-2">共 {{ activeItemCount + deletedItemCount }} 条</span>
               <span class="status-neutral rounded-full px-3 py-2">有效 {{ activeItemCount }} 条</span>
               <span class="status-neutral rounded-full px-3 py-2">已软删除 {{ deletedItemCount }} 条</span>
-              <span class="status-neutral rounded-full px-3 py-2">筛选后 {{ filteredItems.length }} 条</span>
-              <span class="status-neutral rounded-full px-3 py-2">第 {{ currentPage }} / {{ totalPages }} 页</span>
+              <span class="status-neutral rounded-full px-3 py-2">筛选后 {{ filteredCount }} 条</span>
+              <span class="status-neutral rounded-full px-3 py-2">第 {{ currentPage }} 页</span>
             </div>
           </div>
         </div>
@@ -111,14 +111,15 @@
           远端删除采用软删除保留审计痕迹。删除工作区时只会解除子级关联，不会删除子项；恢复工作区时只会恢复工作区记录本身，不会自动重新关联此前解绑的子连接；如果删除与更新并发，以更新为准。默认仅显示有效项；如果需要核对删除记录，可切换到“仅已软删除”或“全部状态”。
         </p>
 
+        <div v-if="loading" class="text-sm text-[var(--muted)]" role="status">读取中...</div>
         <div
-          v-if="filteredItems.length === 0"
+          v-else-if="!errorMessage && items.length === 0"
           class="rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 text-sm text-[var(--muted)]"
         >
           当前筛选条件下没有同步数据。
         </div>
 
-        <template v-else>
+        <template v-else-if="!errorMessage">
           <div class="overflow-x-auto">
             <table class="min-w-full text-left text-sm">
               <thead class="text-[var(--muted)]">
@@ -128,12 +129,12 @@
                   <th class="px-3 py-3 font-medium">密钥版本</th>
                   <th class="px-3 py-3 font-medium">记录版本</th>
                   <th class="px-3 py-3 font-medium">更新时间</th>
-                  <!-- <th class="px-3 py-3 font-medium">状态</th> -->
+                  <th class="px-3 py-3 font-medium">状态</th>
                   <th class="px-3 py-3 font-medium">操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="item in paginatedItems" :key="item.id" class="border-b soft-line last:border-none">
+                <tr v-for="item in items" :key="item.id" class="border-b soft-line last:border-none">
                   <td class="px-3 py-4 font-medium text-[var(--text)]">{{ getSyncItemTypeLabel(item.dataType) }}</td>
                   <td class="px-3 py-4">
                     <p class="max-w-[16rem] truncate font-medium text-[var(--text)]">{{ item.name || item.id }}</p>
@@ -141,14 +142,14 @@
                   <td class="px-3 py-4">{{ formatKeyVersion(item.keyVersion) }}</td>
                   <td class="px-3 py-4">{{ formatRecordVersion(item.version) }}</td>
                   <td class="px-3 py-4 text-[var(--muted)]">{{ formatDate(item.updatedAt) }}</td>
-                  <!-- <td class="px-3 py-4">
+                  <td class="px-3 py-4">
                     <span
                       class="rounded-full px-3 py-1 text-xs font-medium"
                       :class="item.deletedAt ? 'status-danger' : 'status-success'"
                     >
                       {{ item.deletedAt ? "已软删除" : "有效" }}
                     </span>
-                  </td> -->
+                  </td>
                   <td class="px-3 py-4">
                     <div class="flex flex-wrap gap-2">
                       <RouterLink
@@ -160,7 +161,7 @@
                       <button
                         v-if="!item.deletedAt"
                         class="danger-button rounded-xl px-3 py-2 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
-                        :disabled="deletingItemId === item.id"
+                        :disabled="Boolean(deletingItemId || restoringItemId)"
                         @click="deleteItem(item)"
                       >
                         {{ deletingItemId === item.id ? "删除中..." : "删除" }}
@@ -168,7 +169,7 @@
                       <button
                         v-else
                         class="inline-button rounded-xl px-3 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
-                        :disabled="restoringItemId === item.id"
+                        :disabled="Boolean(deletingItemId || restoringItemId)"
                         @click="restoreItem(item)"
                       >
                         {{ restoringItemId === item.id ? "恢复中..." : "恢复" }}
@@ -182,7 +183,7 @@
 
           <div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <p class="text-sm text-[var(--muted)]">
-              当前显示第 {{ pageRange.start }} - {{ pageRange.end }} 条，共 {{ filteredItems.length }} 条筛选结果。
+              当前显示第 {{ pageRange.start }} - {{ pageRange.end }} 条，共 {{ filteredCount }} 条筛选结果。
             </p>
 
             <div class="flex flex-wrap items-center gap-2">
@@ -195,18 +196,8 @@
               </button>
 
               <button
-                v-for="page in visiblePages"
-                :key="page"
-                class="rounded-xl border px-3 py-2 text-sm font-medium transition"
-                :class="page === currentPage ? 'border-[color:rgba(0,217,163,0.22)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'inline-button'"
-                @click="goToPage(page)"
-              >
-                {{ page }}
-              </button>
-
-              <button
                 class="inline-button rounded-xl px-3 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50"
-                :disabled="currentPage === totalPages"
+                :disabled="!nextCursor"
                 @click="goToNextPage"
               >
                 下一页
@@ -220,15 +211,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { ApiError, api } from "@/services/api";
 import { useAuthStore } from "@/stores/auth";
-import type { SyncItem } from "@/types/api";
+import type { SyncItemMetadata, SyncItemStatus, SyncTypeSummary } from "@/types/api";
 import { getSyncItemTypeLabel, isSyncItemType, normalizeSyncItemType } from "@/utils/syncItemType";
 import { formatKeyVersion, formatRecordVersion } from "@/utils/syncItemVersion";
 
-const ALL_TYPES = "__all_types__";
-const ALL_STATUS = "__all_status__";
+const ALL_TYPES = "";
+const ALL_STATUS = "all";
 const ACTIVE_STATUS = "active";
 const DELETED_STATUS = "deleted";
 const pageSizeOptions = [20, 50, 100];
@@ -236,20 +227,26 @@ const pageSizeOptions = [20, 50, 100];
 const auth = useAuthStore();
 
 const loading = ref(false);
-const items = ref<SyncItem[]>([]);
+const items = ref<SyncItemMetadata[]>([]);
+const summary = ref<SyncTypeSummary[]>([]);
 const errorMessage = ref("");
+const pageNotice = ref("");
 const actionMessage = ref("");
 const actionError = ref("");
 const selectedType = ref(ALL_TYPES);
-const selectedStatus = ref(ACTIVE_STATUS);
+const selectedStatus = ref<SyncItemStatus>(ACTIVE_STATUS);
 const pageSize = ref(20);
-const currentPage = ref(1);
+const pageCursors = ref<(string | undefined)[]>([undefined]);
+const currentPage = computed(() => pageCursors.value.length);
+const nextCursor = ref<string | null>(null);
 const deletingItemId = ref("");
 const restoringItemId = ref("");
+let activeRequest: AbortController | null = null;
+let disposed = false;
 
 const itemTypeOptions = computed(() => {
   const uniqueTypes = new Map<string, string>();
-  for (const item of items.value) {
+  for (const item of summary.value) {
     const normalizedType = normalizeSyncItemType(item.dataType);
     if (!normalizedType || uniqueTypes.has(normalizedType)) {
       continue;
@@ -268,69 +265,28 @@ const itemTypeOptions = computed(() => {
     }));
 });
 
-const activeItemCount = computed(() => items.value.filter((item) => !item.deletedAt).length);
-
-const deletedItemCount = computed(() => items.value.filter((item) => Boolean(item.deletedAt)).length);
-
-const filteredItems = computed(() => {
-  const typeFilteredItems =
-    selectedType.value === ALL_TYPES
-      ? items.value
-      : items.value.filter((item) => isSyncItemType(item.dataType, selectedType.value));
-
-  if (selectedStatus.value === ACTIVE_STATUS) {
-    return typeFilteredItems.filter((item) => !item.deletedAt);
-  }
-
-  if (selectedStatus.value === DELETED_STATUS) {
-    return typeFilteredItems.filter((item) => Boolean(item.deletedAt));
-  }
-
-  return typeFilteredItems;
-});
-
-const totalPages = computed(() => {
-  return Math.max(1, Math.ceil(filteredItems.value.length / pageSize.value));
-});
-
-const paginatedItems = computed(() => {
-  const start = (currentPage.value - 1) * pageSize.value;
-  const end = start + pageSize.value;
-  return filteredItems.value.slice(start, end);
-});
-
+const activeItemCount = computed(() => summary.value.reduce((total, item) => total + item.active, 0));
+const deletedItemCount = computed(() => summary.value.reduce((total, item) => total + item.deleted, 0));
+const filteredCount = computed(() => summary.value.reduce((total, item) => {
+  if (selectedType.value && !isSyncItemType(item.dataType, selectedType.value)) return total;
+  if (selectedStatus.value === ACTIVE_STATUS) return total + item.active;
+  if (selectedStatus.value === DELETED_STATUS) return total + item.deleted;
+  return total + item.active + item.deleted;
+}, 0));
 const pageRange = computed(() => {
-  if (filteredItems.value.length === 0) {
-    return {
-      start: 0,
-      end: 0,
-    };
-  }
-
   const start = (currentPage.value - 1) * pageSize.value + 1;
-  const end = Math.min(filteredItems.value.length, currentPage.value * pageSize.value);
-
-  return { start, end };
-});
-
-const visiblePages = computed(() => {
-  const maxVisiblePages = 5;
-  let start = Math.max(1, currentPage.value - 2);
-  let end = Math.min(totalPages.value, start + maxVisiblePages - 1);
-  start = Math.max(1, end - maxVisiblePages + 1);
-
-  return Array.from({ length: end - start + 1 }, (_, index) => start + index);
+  return { start, end: start + items.value.length - 1 };
 });
 
 function formatDate(value: string) {
   return new Date(value).toLocaleString("zh-CN");
 }
 
-function getItemDisplayName(item: SyncItem) {
+function getItemDisplayName(item: SyncItemMetadata) {
   return item.name.trim() || item.id;
 }
 
-function buildDeletePrompt(item: SyncItem) {
+function buildDeletePrompt(item: SyncItemMetadata) {
   const lines = [
     `确认要删除${getSyncItemTypeLabel(item.dataType)}「${getItemDisplayName(item)}」吗？`,
     "这会把当前远端记录标记为已软删除。",
@@ -345,7 +301,7 @@ function buildDeletePrompt(item: SyncItem) {
   return lines.join("\n");
 }
 
-function buildRestorePrompt(item: SyncItem) {
+function buildRestorePrompt(item: SyncItemMetadata) {
   const lines = [
     `确认要恢复${getSyncItemTypeLabel(item.dataType)}「${getItemDisplayName(item)}」吗？`,
     "这会清除当前远端记录的软删除标记。",
@@ -360,65 +316,60 @@ function buildRestorePrompt(item: SyncItem) {
   return lines.join("\n");
 }
 
-function applyDeletedItem(itemId: string, version: number, updatedAt: string, deletedAt: string | null) {
-  items.value = items.value.map((item) => {
-    if (item.id !== itemId) {
-      return item;
-    }
-
-    return {
-      ...item,
-      version,
-      updatedAt,
-      deletedAt,
-    };
-  });
-}
-
-function applyRestoredItem(restoredItem: SyncItem) {
-  items.value = items.value.map((item) => {
-    if (item.id !== restoredItem.id) {
-      return item;
-    }
-
-    return restoredItem;
-  });
-}
-
-function goToPage(page: number) {
-  currentPage.value = page;
-}
-
 function goToPreviousPage() {
   if (currentPage.value > 1) {
-    currentPage.value -= 1;
+    pageCursors.value.pop();
+    void loadItems();
   }
 }
 
 function goToNextPage() {
-  if (currentPage.value < totalPages.value) {
-    currentPage.value += 1;
+  if (nextCursor.value) {
+    pageCursors.value.push(nextCursor.value);
+    void loadItems();
   }
 }
 
-async function loadItems() {
+async function loadItems({ reset = false, notice = "" } = {}) {
+  if (disposed) return;
+  if (reset) pageCursors.value = [undefined];
+  const cursor = pageCursors.value[currentPage.value - 1];
+  activeRequest?.abort();
+  const controller = new AbortController();
+  activeRequest = controller;
   loading.value = true;
   errorMessage.value = "";
+  pageNotice.value = notice;
+  nextCursor.value = null;
 
   try {
-    items.value = await api.listSyncItems(auth.token!);
-    const hasSelectedType = items.value.some((item) => isSyncItemType(item.dataType, selectedType.value));
-    if (selectedType.value !== ALL_TYPES && !hasSelectedType) {
-      selectedType.value = ALL_TYPES;
-    }
+    const [nextSummary, page] = await Promise.all([
+      api.getSyncSummary(auth.token!, controller.signal),
+      api.listSyncMetadata(auth.token!, {
+        limit: pageSize.value,
+        status: selectedStatus.value,
+        dataType: selectedType.value || undefined,
+        cursor,
+        signal: controller.signal,
+      }),
+    ]);
+    if (controller.signal.aborted) return;
+    summary.value = nextSummary;
+    items.value = page.data;
+    nextCursor.value = page.nextCursor ?? null;
   } catch (error) {
+    if (controller.signal.aborted) return;
+    if (cursor && error instanceof ApiError && error.status === 409) {
+      await loadItems({ reset: true, notice: "同步数据已变化，已返回第一页。" });
+      return;
+    }
     errorMessage.value = error instanceof ApiError ? error.message : "读取同步项列表失败";
   } finally {
-    loading.value = false;
+    if (!controller.signal.aborted) loading.value = false;
   }
 }
 
-async function deleteItem(item: SyncItem) {
+async function deleteItem(item: SyncItemMetadata) {
   if (deletingItemId.value || restoringItemId.value || item.deletedAt) {
     return;
   }
@@ -433,20 +384,15 @@ async function deleteItem(item: SyncItem) {
   deletingItemId.value = item.id;
 
   try {
-    const result = await api.deleteSyncItem(auth.token!, item.id, item.version);
-    applyDeletedItem(
-      result.item.id,
-      result.item.version,
-      result.item.updatedAt,
-      result.item.deletedAt,
-    );
+    await api.deleteSyncItem(auth.token!, item.id, item.version);
+    await loadItems({ reset: true });
     actionMessage.value = isSyncItemType(item.dataType, "workspace")
       ? "工作区同步项已软删除，子连接会在后续同步中解除关联。"
       : "同步项已软删除。";
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
-      actionError.value = "删除未生效：该记录已被更新或状态已变化，已刷新为最新数据。";
-      await loadItems();
+      actionError.value = "删除未生效：该记录已被更新或状态已变化。";
+      await loadItems({ reset: true });
     } else {
       actionError.value = error instanceof ApiError ? error.message : "删除同步项失败";
     }
@@ -455,7 +401,7 @@ async function deleteItem(item: SyncItem) {
   }
 }
 
-async function restoreItem(item: SyncItem) {
+async function restoreItem(item: SyncItemMetadata) {
   if (restoringItemId.value || deletingItemId.value || !item.deletedAt) {
     return;
   }
@@ -470,15 +416,15 @@ async function restoreItem(item: SyncItem) {
   restoringItemId.value = item.id;
 
   try {
-    const restored = await api.restoreSyncItem(auth.token!, item);
-    applyRestoredItem(restored);
+    await api.restoreSyncItemVersion(auth.token!, item.id, item.version);
+    await loadItems({ reset: true });
     actionMessage.value = isSyncItemType(item.dataType, "workspace")
       ? "工作区同步项已恢复。注意：此前解绑的子连接不会自动重新关联。"
       : "同步项已恢复。";
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) {
-      actionError.value = "恢复未生效：该记录已被更新或状态已变化，已刷新为最新数据。";
-      await loadItems();
+      actionError.value = "恢复未生效：该记录已被更新或状态已变化。";
+      await loadItems({ reset: true });
     } else {
       actionError.value = error instanceof ApiError ? error.message : "恢复同步项失败";
     }
@@ -487,29 +433,9 @@ async function restoreItem(item: SyncItem) {
   }
 }
 
-watch(selectedType, () => {
-  currentPage.value = 1;
-});
-
-watch(selectedStatus, () => {
-  currentPage.value = 1;
-});
-
-watch(pageSize, () => {
-  currentPage.value = 1;
-});
-
-watch(
-  () => filteredItems.value.length,
-  () => {
-    if (currentPage.value > totalPages.value) {
-      currentPage.value = totalPages.value;
-    }
-  },
-  { immediate: true },
-);
-
-onMounted(() => {
-  void loadItems();
+watch([selectedType, selectedStatus, pageSize], () => void loadItems({ reset: true }), { immediate: true });
+onBeforeUnmount(() => {
+  disposed = true;
+  activeRequest?.abort();
 });
 </script>

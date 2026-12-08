@@ -2,13 +2,18 @@
 
 更新包和远程桌面 provider 的 SHA256 均在后台以 64 KiB 缓冲区校验；包体硬上限 2 GiB，网络元数据上限 2 MiB。哈希不匹配禁止安装。SHA256 清单本身无法证明发布者身份。
 
-## 启用签名
+## 准备信任根、镜像与扩展市场
 
 1. 在外部密钥管理环境生成并保管 Ed25519 私钥，不提交私钥、不写入客户端。
-2. 用 `node scripts/sign-release.mjs <安装包> <product> <version> <target> <到期Unix秒> <外部私钥.pem>` 生成 `<安装包>.manifest.json`。文件已存在会报错，避免误覆盖。
-3. product 为主程序 `omnihub` 或 `remote-desktop/rdp`、`remote-desktop/vnc`；target 必须是精确 target triple，version 使用 SemVer。
-4. 把 sidecar 与安装包发布在同一 HTTPS 目录。工具输出的是公钥；构建客户端时设置 `OMNIHUB_RELEASE_PUBLIC_KEYS=<base64原始32字节公钥>`。多公钥使用逗号分隔，支持轮换期重叠。
-5. 先发布签名包，再发布固定公钥的客户端。构建脚本跟踪公钥环境变量变化。固定公钥后，缺签、错签、过期、产品/平台/版本/hash 不一致均拒绝；主程序拒绝低于当前版本的更新。Provider 签名不得低于内置兼容版本下限。
+2. 用 `node scripts/sign-release.mjs <安装包> <product> <version> <target> <到期Unix秒> <外部私钥.pem>` 生成 `<安装包>.manifest.json`。文件已存在会报错。工具会输出相应的原始 32 字节公钥（标准 Base64）。
+3. 签名主体使用 `omnihub`、`remote-desktop/rdp` 或 `remote-desktop/vnc`。使用客户端实际请求的 target triple 和 SemVer 版本。先在主程序更新镜像与 RDP/VNC 扩展市场发布现有支持包及其签名。把 archive 和同名 sidecar 放在同一 HTTPS 目录，并核对更新 API、市场清单或校验和中登记的 SHA256 与签名一致。镜像同步新发行时也要同时同步对应 sidecar。
+
+## 配置正式标签发布
+
+1. 在仓库的 GitHub Actions **Variables** 中设置 `OMNIHUB_RELEASE_PUBLIC_KEYS`。多把公钥用逗号分隔，包含主程序与市场当前使用的签名公钥。已有客户端只信任原先编入的公钥，轮换时先在仍由旧钥签名的版本中交付新旧信任根，再切换签名钥。
+2. 创建 `release-signing` 环境，设定必需审核人，将部署限制为受保护的 `v*` 标签，并按仓库策略限制这些标签的创建、移动和删除。仅在该环境的 **Secrets** 中设置 `OMNIHUB_RELEASE_SIGNING_KEY`，填入 Ed25519 私钥 PEM 原文。对应公钥必须出现在上一步的信任根中。
+3. 用已审核提交推送 `v<SemVer>` 标签，版本必须与 `main/Cargo.toml` 一致。构建将校验后的公钥显式传给 Cargo。签名任务经环境审批后签出四个目标的归档及两个 macOS DMG，签名有效期为 365 天。发布任务逐个复验签名、元数据与文件哈希，然后用验证返回的文件清单创建 GitHub Release。手动运行可生成构建产物。
+4. 发布后确认下载页和更新 API 指向签好的文件。信任根配置完成后客户端会拒绝缺签、错签、过期、产品、平台、版本或 SHA256 不匹配的包。主程序会拒绝低于当前版本的更新，provider 会拒绝低于内置兼容下限的版本。
 
 未配置公钥的构建继续使用原 SHA256 模式。此次代码没有生产公钥，不能宣称已启用发布者认证。信任根需通过可信发行渠道交付；任意替换客户端二进制不在清单签名保证范围内。Provider 暂未实现跨卸载的单调版本持久记录，签名的旧兼容版本在有效期内仍可能被重放；发布时应使用短有效期。
 

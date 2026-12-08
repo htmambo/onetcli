@@ -129,6 +129,24 @@ pub struct PostgresDbConnection {
 }
 
 impl PostgresDbConnection {
+    async fn cancel_export_query(&self, client: &Client) -> DbError {
+        use crate::table_export_stream::{CANCEL_IO_TIMEOUT, receiver_closed};
+
+        let token = client.cancel_token();
+        let cancel = async {
+            if Self::ssl_mode(&self.config) == SslMode::Disable {
+                token.cancel_query(NoTls).await
+            } else {
+                token
+                    .cancel_query(Self::build_tls_connector(&self.config)?)
+                    .await
+            }
+            .map_err(|error| DbError::query_with_source("table export cancellation failed", error))
+        };
+        let _ = tokio::time::timeout(CANCEL_IO_TIMEOUT, cancel).await;
+        receiver_closed()
+    }
+
     /// 依据脚本里的事务控制语句更新事务状态。
     ///
     /// 入参必须是驱动解析器切分后的语句，不能是原始脚本文本。
@@ -516,6 +534,70 @@ impl PostgresDbConnection {
 
 #[async_trait]
 impl DbConnection for PostgresDbConnection {
+    async fn stream_table_export(
+        &self,
+        sql: &str,
+        sender: mpsc::Sender<crate::TableExportChunk>,
+    ) -> Result<(), DbError> {
+        use crate::table_export_stream::{
+            ExportBatch, TableExportChunk, TableExportValue, receiver_closed,
+        };
+        use smol::stream::StreamExt;
+
+        let guard = self.client.lock().await;
+        let client = guard.as_ref().ok_or(DbError::NotConnected)?;
+        let error = |e| DbError::query_with_source("table export failed", e);
+        let statement = tokio::select! {
+            biased;
+            _ = sender.closed() => return Err(self.cancel_export_query(client).await),
+            result = client.prepare(sql) => result.map_err(error)?,
+        };
+        let header = statement
+            .columns()
+            .iter()
+            .map(|column| {
+                QueryColumnMeta::new(column.name().to_owned(), column.type_().name().to_owned())
+            })
+            .collect();
+        let rows = tokio::select! {
+            biased;
+            _ = sender.closed() => return Err(self.cancel_export_query(client).await),
+            result = client.query_raw(&statement, std::iter::empty::<&str>()) => result.map_err(error)?,
+        };
+        tokio::pin!(rows);
+        if sender
+            .send(TableExportChunk::Columns(header))
+            .await
+            .is_err()
+        {
+            return Err(self.cancel_export_query(client).await);
+        }
+        let mut batch = ExportBatch::default();
+        loop {
+            let row = tokio::select! {
+                _ = sender.closed() => return Err(self.cancel_export_query(client).await),
+                result = rows.next() => result.transpose().map_err(error)?,
+            };
+            let Some(row) = row else { break };
+            let values = (0..row.len())
+                .map(|index| {
+                    row.try_get::<_, Option<String>>(index)
+                        .map(|value| value.map_or(TableExportValue::Null, TableExportValue::Text))
+                        .map_err(error)
+                })
+                .collect::<Result<_, _>>()?;
+            if let Some(chunk) = batch.push(values)? {
+                if sender.send(chunk).await.is_err() {
+                    return Err(self.cancel_export_query(client).await);
+                }
+            }
+        }
+        if let Some(chunk) = batch.take() {
+            sender.send(chunk).await.map_err(|_| receiver_closed())?;
+        }
+        Ok(())
+    }
+
     /// 事务状态由脚本里的 BEGIN/COMMIT/ROLLBACK 推导：
     /// 没有显式开启事务时无需在会话释放时再发一次 ROLLBACK。
     async fn has_active_transaction(&self) -> bool {

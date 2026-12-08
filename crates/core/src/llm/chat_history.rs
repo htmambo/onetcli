@@ -318,6 +318,11 @@ pub struct MessageRepository {
     conn: SqliteConnection,
 }
 
+const CHAT_HISTORY_BEFORE_SQL: &str =
+    "SELECT id, session_id, role, content, created_at, tool_call_id, tool_calls_json FROM chat_messages
+     WHERE session_id = ?1 AND (created_at, id) < (?2, ?3)
+     ORDER BY created_at DESC, id DESC LIMIT ?4";
+
 impl MessageRepository {
     pub fn new(conn: SqliteConnection) -> Self {
         Self { conn }
@@ -468,13 +473,16 @@ impl MessageRepository {
             return Ok(Vec::new());
         }
         let limit = limit.min(500);
+        let Some((created_at, id)) = before else {
+            return self.list_by_session_limit(session_id, limit);
+        };
         self.conn.with_connection(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT id, session_id, role, content, created_at, tool_call_id, tool_calls_json FROM chat_messages
-                 WHERE session_id = ?1 AND (?2 IS NULL OR (created_at, id) < (?2, ?3))
-                 ORDER BY created_at DESC, id DESC LIMIT ?4"
-            )?;
-            let mut rows = statement.query_map(params![session_id, before.map(|p| p.0), before.map(|p| p.1), limit], ChatMessage::from_row)?
+            let mut statement = conn.prepare(CHAT_HISTORY_BEFORE_SQL)?;
+            let mut rows = statement
+                .query_map(
+                    params![session_id, created_at, id, limit],
+                    ChatMessage::from_row,
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.reverse();
             Ok(rows)
@@ -572,7 +580,9 @@ impl MessageRepository {
 // Test setup and assertions must fail fast if their prerequisites are violated.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{ChatMessage, ChatSession, MessageRepository, SessionRepository};
+    use super::{
+        CHAT_HISTORY_BEFORE_SQL, ChatMessage, ChatSession, MessageRepository, SessionRepository,
+    };
     use crate::storage::StorageManager;
     use crate::storage::traits::Repository;
 
@@ -585,6 +595,26 @@ mod tests {
         storage.register(SessionRepository::new(storage.connection()));
         storage.register(MessageRepository::new(storage.connection()));
         storage
+    }
+
+    #[test]
+    fn deep_history_page_uses_the_timestamp_range_of_the_session_index() {
+        let storage = temp_storage();
+        storage
+            .connection()
+            .with_connection(|conn| {
+                let mut statement =
+                    conn.prepare(&format!("EXPLAIN QUERY PLAN {CHAT_HISTORY_BEFORE_SQL}"))?;
+                let plans = statement
+                    .query_map([1, 5, 2, 100], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert!(
+                    plans.iter().any(|plan| plan.contains("created_at<?")),
+                    "{plans:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

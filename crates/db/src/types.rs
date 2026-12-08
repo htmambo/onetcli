@@ -228,6 +228,9 @@ pub struct ColumnInfo {
     pub data_type: String,
     pub is_nullable: bool,
     pub is_primary_key: bool,
+    /// Generated/computed columns are queryable but must not be inserted or updated.
+    #[serde(default)]
+    pub is_generated: bool,
     pub default_value: Option<String>,
     pub comment: Option<String>,
     /// 列级字符集（如 MySQL 的 CHARACTER_SET_NAME）

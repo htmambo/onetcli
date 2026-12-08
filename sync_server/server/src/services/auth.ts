@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { DatabaseClient } from "../db/database.js";
-import type { PublicUser } from "../types/models.js";
+import type { PublicUser, UserRecord } from "../types/models.js";
 import { createOpaqueToken, hashPassword, sha256, verifyPassword } from "../utils/crypto.js";
 import { plusHoursIso } from "../utils/time.js";
 
@@ -28,7 +28,9 @@ export class AuthService {
     }
 
     const user = this.database.createUser(normalizedEmail, await hashPassword(password));
-    return this.createSessionForUser(user.id);
+    const payload = this.createSessionForVerifiedUser(user);
+    if (!payload) throw new Error("注册失败");
+    return payload;
   }
 
   async login(email: string, password: string): Promise<AuthSessionPayload> {
@@ -44,9 +46,8 @@ export class AuthService {
       throw new Error("账号已被禁用");
     }
 
-    const payload = this.createSessionForUser(user.id);
-    this.database.touchLastLogin(user.id);
-
+    const payload = this.createSessionForVerifiedUser(user, true);
+    if (!payload) throw new Error("邮箱或密码错误");
     return payload;
   }
 
@@ -55,7 +56,7 @@ export class AuthService {
     currentPassword: string,
     nextPassword: string,
     currentTokenHash: string,
-  ): Promise<number> {
+  ): Promise<void> {
     passwordSchema.parse(currentPassword);
     passwordSchema.parse(nextPassword);
 
@@ -64,12 +65,13 @@ export class AuthService {
       throw new Error("当前密码错误");
     }
 
-    this.database.updateUserPasswordAndRevokeOtherSessions(
+    const changed = this.database.updateUserPasswordAndRevokeOtherSessions(
       userId,
+      user.password_hash,
       await hashPassword(nextPassword),
       currentTokenHash,
     );
-    return this.database.countSessionsByUserId(userId);
+    if (!changed) throw new Error("密码或会话状态已变化，请重新登录");
   }
 
   updateProfile(userId: string, nickname: string): PublicUser {
@@ -86,10 +88,7 @@ export class AuthService {
   }
 
   authenticateBearerToken(token: string): { tokenHash: string; user: PublicUser } | null {
-    if (Date.now() >= this.nextSessionCleanup) {
-      this.database.deleteExpiredSessions();
-      this.nextSessionCleanup = Date.now() + 60_000;
-    }
+    this.pruneExpiredSessions();
     const tokenHash = sha256(token);
     const sessionWithUser = this.database.findSessionWithUserByTokenHash(tokenHash);
     if (!sessionWithUser) {
@@ -128,40 +127,30 @@ export class AuthService {
   }
 
   refresh(refreshToken: string): AuthSessionPayload {
-    const current = this.authenticateBearerToken(refreshToken);
-    if (!current) {
-      throw new Error("刷新令牌无效");
-    }
-
-    this.revokeSession(current.tokenHash);
-    return this.createSessionForUser(current.user.id);
+    this.pruneExpiredSessions();
+    const credentials = this.newSessionCredentials();
+    const user = this.database.rotateSession(sha256(refreshToken), sha256(credentials.token), credentials.expiresAt);
+    if (!user) throw new Error("刷新令牌无效");
+    return { ...credentials, user };
   }
 
-  private createSessionForUser(userId: string): AuthSessionPayload {
-    const user = this.database.findUserById(userId);
-    if (!user) {
-      throw new Error("用户不存在");
-    }
+  private createSessionForVerifiedUser(verified: UserRecord, recordLogin = false): AuthSessionPayload | null {
+    const credentials = this.newSessionCredentials();
+    const user = this.database.createSessionForVerifiedUser(
+      verified.id, verified.password_hash, sha256(credentials.token), credentials.expiresAt, recordLogin,
+    );
+    return user ? { ...credentials, user } : null;
+  }
 
+  private newSessionCredentials(): Omit<AuthSessionPayload, "user"> {
     const token = createOpaqueToken();
-    const tokenHash = sha256(token);
-    const expiresAt = plusHoursIso(this.sessionTtlHours);
-    this.database.createSession(userId, tokenHash, expiresAt);
+    return { token, refreshToken: token, expiresAt: plusHoursIso(this.sessionTtlHours) };
+  }
 
-    return {
-      token,
-      refreshToken: token,
-      expiresAt,
-      user: {
-        id: user.id,
-        email: user.email,
-        nickname: user.nickname,
-        role: user.role,
-        status: user.status,
-        createdAt: user.created_at,
-        updatedAt: user.updated_at,
-        lastLoginAt: user.last_login_at,
-      },
-    };
+  private pruneExpiredSessions() {
+    if (Date.now() >= this.nextSessionCleanup) {
+      this.database.deleteExpiredSessions();
+      this.nextSessionCleanup = Date.now() + 60_000;
+    }
   }
 }

@@ -1640,19 +1640,23 @@ pub trait DatabasePlugin: Send + Sync {
         connection: &dyn DbConnection,
         request: TableDataRequest,
     ) -> Result<TableDataResponse> {
-        let start_time = std::time::Instant::now();
+        let start = std::time::Instant::now();
+        let total_count = self.count_table_rows(connection, &request).await?;
+        let mut response = self.query_table_page(connection, &request).await?;
+        response.total_count = total_count;
+        response.duration = start.elapsed().as_millis();
+        Ok(response)
+    }
 
+    async fn count_table_rows(
+        &self,
+        connection: &dyn DbConnection,
+        request: &TableDataRequest,
+    ) -> Result<usize> {
         let where_clause = match request.where_clause {
             Some(ref c) if !c.trim().is_empty() => format!(" WHERE {}", c.trim()),
             _ => String::new(),
         };
-        let order_clause = match request.order_by_clause {
-            Some(ref c) if !c.trim().is_empty() => format!(" ORDER BY {}", c.trim()),
-            _ => String::new(),
-        };
-
-        // Calculate offset
-        let offset = (request.page.saturating_sub(1)) * request.page_size;
 
         // Build table reference
         let table_ref = self.format_table_reference(
@@ -1677,7 +1681,7 @@ pub trait DatabasePlugin: Send + Sync {
             .and_then(|cache| cache.get(&count_cache_key));
 
         // Get total count
-        let total_count = match cached_count {
+        Ok(match cached_count {
             Some(count) => count,
             None => {
                 // 统计值解析不出来时按 0 处理（与改动前一致），
@@ -1704,7 +1708,32 @@ pub trait DatabasePlugin: Send + Sync {
                 }
                 count
             }
+        })
+    }
+
+    async fn query_table_page(
+        &self,
+        connection: &dyn DbConnection,
+        request: &TableDataRequest,
+    ) -> Result<TableDataResponse> {
+        let start_time = std::time::Instant::now();
+        let where_clause = match request.where_clause.as_deref().map(str::trim) {
+            Some(clause) if !clause.is_empty() => format!(" WHERE {clause}"),
+            _ => String::new(),
         };
+        let order_clause = match request.order_by_clause.as_deref().map(str::trim) {
+            Some(clause) if !clause.is_empty() => format!(" ORDER BY {clause}"),
+            _ => String::new(),
+        };
+        let offset = request
+            .page
+            .saturating_sub(1)
+            .saturating_mul(request.page_size);
+        let table_ref = self.format_table_reference(
+            &request.database,
+            request.schema.as_deref(),
+            &request.table,
+        );
 
         // Query with pagination, include rowid if supported
         let pagination = self.format_pagination(request.page_size, offset, &order_clause);
@@ -1731,7 +1760,7 @@ pub trait DatabasePlugin: Send + Sync {
 
         Ok(TableDataResponse {
             query_result,
-            total_count,
+            total_count: 0,
             page: request.page,
             page_size: request.page_size,
             duration,
@@ -1934,21 +1963,23 @@ pub trait DatabasePlugin: Send + Sync {
                 if data.is_empty() {
                     return None;
                 }
-                let columns: Vec<String> = request
+                let (columns, values): (Vec<_>, Vec<_>) = request
                     .columns
                     .iter()
-                    .map(|column| self.quote_identifier(&*column.name))
-                    .collect();
-                let values: Vec<String> = data
-                    .iter()
-                    .map(|value| {
-                        if value == "NULL" || value.is_empty() {
+                    .zip(data)
+                    .filter(|(column, _)| !column.is_generated)
+                    .map(|(column, value)| {
+                        let literal = if value == "NULL" || value.is_empty() {
                             "NULL".to_string()
                         } else {
                             format!("'{}'", value.replace('\'', "''"))
-                        }
+                        };
+                        (self.quote_identifier(&column.name), literal)
                     })
-                    .collect();
+                    .unzip();
+                if columns.is_empty() {
+                    return None;
+                }
 
                 Some(format!(
                     "INSERT INTO {} ({}) VALUES ({})",

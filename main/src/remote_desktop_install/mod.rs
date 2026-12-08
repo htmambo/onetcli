@@ -57,7 +57,7 @@ struct InstallContext {
     home: WeakEntity<HomePage>,
     connection: StoredConnection,
     protocol: StorageRemoteDesktopProtocol,
-    provider_id: String,
+    runtime_protocol: RemoteDesktopProtocol,
     provider_label: String,
     connection_name: String,
     http_client: Arc<dyn HttpClient>,
@@ -82,7 +82,7 @@ fn prompt_provider_install(
         connection_name: connection.name.clone(),
         connection,
         protocol,
-        provider_id: runtime_protocol.provider_id().to_string(),
+        runtime_protocol,
         provider_label: runtime_protocol.label().to_string(),
         http_client: cx.http_client(),
     };
@@ -170,9 +170,9 @@ fn spawn_install_task(
     cx: &mut App,
 ) -> Task<Result<anyhow::Result<PathBuf>, JoinError>> {
     let http_client = Arc::clone(&ctx.http_client);
-    let provider_id = ctx.provider_id.clone();
+    let protocol = ctx.runtime_protocol;
     Tokio::spawn(cx, async move {
-        let result = run_install(http_client, &provider_id, &snapshot).await;
+        let result = run_install(http_client, protocol, &snapshot).await;
         if let Err(error) = &result {
             push_snapshot(
                 &snapshot,
@@ -187,10 +187,10 @@ fn spawn_install_task(
 
 async fn run_install(
     http_client: Arc<dyn HttpClient>,
-    provider_id: &str,
+    protocol: RemoteDesktopProtocol,
     snapshot: &Arc<Mutex<VecDeque<DownloadProgress>>>,
 ) -> anyhow::Result<PathBuf> {
-    let package = fetch_provider_package(Arc::clone(&http_client), provider_id).await?;
+    let package = fetch_provider_package(Arc::clone(&http_client), protocol.provider_id()).await?;
     tracing::debug!(
         version = %package.version,
         "{}",
@@ -211,12 +211,21 @@ async fn run_install(
     )
     .await?;
     push_snapshot(snapshot, DownloadProgress::Finished);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    crate::update::release_auth::check_expiry(package.signature_expires_at, now)
-        .map_err(anyhow::Error::msg)?;
-    install_provider_from_archive(&archive.path, &default_providers_root()?)
+    tokio::task::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(anyhow::Error::msg)?
+            .as_secs();
+        crate::update::release_auth::check_expiry(package.signature_expires_at, now)
+            .map_err(anyhow::Error::msg)?;
+        install_provider_from_archive(
+            &archive.path,
+            &default_providers_root()?,
+            protocol,
+            &package.version,
+        )
+    })
+    .await?
 }
 
 fn push_snapshot(snapshot: &Arc<Mutex<VecDeque<DownloadProgress>>>, progress: DownloadProgress) {

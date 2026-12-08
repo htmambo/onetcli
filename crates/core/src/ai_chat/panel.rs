@@ -15,9 +15,9 @@ use crate::storage::{GlobalStorageState, StorageManager, traits::Repository};
 use gpui::KeyBinding;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Context, Corner, Entity, EventEmitter,
-    FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, ListAlignment, ListOffset,
+    ListState as MessageListState, ParentElement, Render, SharedString, Styled, Subscription,
+    Window, div, list, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme, Disableable, IconName, Sizable, Size, WindowExt as _,
@@ -317,6 +317,7 @@ pub struct AiChatPanel {
 
     /// 共享业务逻辑引擎
     engine: ChatEngine,
+    message_list: MessageListState,
 
     ai_input_state: Entity<InputState>,
     /// 上下箭头历史记录（M1-M6 公共组件）
@@ -440,6 +441,7 @@ impl AiChatPanel {
         let mut panel = Self {
             focus_handle,
             engine,
+            message_list: MessageListState::new(1, ListAlignment::Bottom, px(240.)),
             ai_input_state: agent_input_state,
             history: InputHistory::new(),
             provider_select_state,
@@ -668,6 +670,7 @@ impl AiChatPanel {
         self.history_load.begin();
         self.engine.cancel_current_operation();
         self.engine.start_new_session();
+        self.message_list.reset(1);
         self.history_before = None;
         self.has_older_messages = false;
         self.loading_older_messages = false;
@@ -959,6 +962,7 @@ impl AiChatPanel {
         self.engine.cancel_current_operation();
         self.engine.session_id = Some(session_id);
         self.engine.messages.clear();
+        self.message_list.reset(1);
         self.engine.is_loading = true;
         self.history_before = None;
         self.has_older_messages = false;
@@ -1005,7 +1009,12 @@ impl AiChatPanel {
                         this.history_before = messages.first().map(|m| (m.created_at, m.id));
                         let mut page = ChatEngine::messages_from_history(&messages);
                         if before.is_some() {
-                            page.append(&mut this.engine.messages);
+                            this.sync_message_list_count();
+                            prepend_history_page(
+                                &this.message_list,
+                                &mut page,
+                                &mut this.engine.messages,
+                            );
                         }
                         this.engine.messages = page;
                     }
@@ -1091,14 +1100,13 @@ impl AiChatPanel {
         self.engine.push_user_message(content.clone());
         let assistant_msg_id = self.engine.push_streaming_assistant();
 
-        self.engine.auto_scroll_enabled = true;
         self.engine.is_loading = true;
 
         // 创建取消令牌
         let cancel_token = CancellationToken::new();
         self.engine.cancel_token = Some(cancel_token.clone());
 
-        self.engine.scroll_to_bottom();
+        self.scroll_messages_to_bottom();
         cx.notify();
 
         // ChatStreamProcessor::start 内部用 tokio::spawn 把流式请求派到
@@ -1205,7 +1213,6 @@ impl AiChatPanel {
                                         return;
                                     }
                                     this.engine.append_streaming_content(&msg_id, &delta);
-                                    this.engine.scroll_to_bottom();
                                     cx.notify();
                                 })
                             });
@@ -1222,7 +1229,6 @@ impl AiChatPanel {
                                         return;
                                     }
                                     this.engine.append_streaming_reasoning(&msg_id, &delta);
-                                    this.engine.scroll_to_bottom();
                                     cx.notify();
                                 })
                             });
@@ -1270,7 +1276,6 @@ impl AiChatPanel {
                                 .finalize_streaming(&assistant_msg_id, full_content);
                             this.engine.is_loading = false;
                             this.engine.cancel_token = None;
-                            this.engine.scroll_to_bottom();
                             cx.notify();
                         });
                         break;
@@ -1286,7 +1291,6 @@ impl AiChatPanel {
                                     this.engine.set_message_error(&msg_id, message);
                                     this.engine.is_loading = false;
                                     this.engine.cancel_token = None;
-                                    this.engine.scroll_to_bottom();
                                     cx.notify();
                                 })
                             });
@@ -1350,12 +1354,11 @@ impl AiChatPanel {
         self.engine.push_user_message(content.clone());
         let assistant_msg_id = self.engine.push_streaming_assistant();
 
-        self.engine.auto_scroll_enabled = true;
         self.engine.is_loading = true;
 
         let cancel_token = CancellationToken::new();
         self.engine.cancel_token = Some(cancel_token.clone());
-        self.engine.scroll_to_bottom();
+        self.scroll_messages_to_bottom();
         cx.notify();
 
         let registry = cx.global::<AgentRegistry>().clone();
@@ -1520,7 +1523,6 @@ impl AiChatPanel {
                                             is_done: false,
                                         };
                                     }
-                                    this.engine.scroll_to_bottom();
                                     cx.notify();
                                 });
                             });
@@ -1543,7 +1545,6 @@ impl AiChatPanel {
                                         return;
                                     }
                                     this.engine.append_streaming_content(&msg_id, &delta);
-                                    this.engine.scroll_to_bottom();
                                     if refresh {
                                         cx.notify();
                                     }
@@ -1598,7 +1599,6 @@ impl AiChatPanel {
                                         title,
                                         args_summary,
                                     );
-                                    this.engine.scroll_to_bottom();
                                     cx.notify();
                                 });
                             });
@@ -1670,7 +1670,6 @@ impl AiChatPanel {
                                 .finalize_streaming(&assistant_msg_id, display_content);
                             this.engine.is_loading = false;
                             this.engine.cancel_token = None;
-                            this.engine.scroll_to_bottom();
                             cx.notify();
                         });
                         break;
@@ -1686,7 +1685,6 @@ impl AiChatPanel {
                                     this.engine.set_message_error(&msg_id, message);
                                     this.engine.is_loading = false;
                                     this.engine.cancel_token = None;
-                                    this.engine.scroll_to_bottom();
                                     cx.notify();
                                 });
                             });
@@ -1795,13 +1793,18 @@ impl AiChatPanel {
         args_summary: String,
     ) {
         let msg = ChatMessageUI::tool_call(call_id, name, seq, title, args_summary);
+        self.sync_message_list_count();
         match self
             .engine
             .messages
             .iter()
             .position(|m| m.id == assistant_msg_id)
         {
-            Some(pos) => self.engine.messages.insert(pos, msg),
+            Some(pos) => {
+                let row = pos + 1;
+                self.message_list.splice(row..row, 1);
+                self.engine.messages.insert(pos, msg);
+            }
             None => self.engine.messages.push(msg),
         }
     }
@@ -1908,45 +1911,77 @@ impl AiChatPanel {
             )
     }
 
-    fn render_messages(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sync_message_list_count(&self) {
+        let count = self.engine.messages.len() + 1;
+        let previous = self.message_list.item_count();
+        if previous < count {
+            self.message_list
+                .splice(previous..previous, count - previous);
+        } else if previous > count {
+            self.message_list.splice(count..previous, 0);
+        }
+    }
+
+    fn scroll_messages_to_bottom(&self) {
+        self.sync_message_list_count();
+        self.message_list.scroll_to(ListOffset {
+            item_ix: self.message_list.item_count(),
+            offset_in_item: px(0.),
+        });
+    }
+
+    fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_message_list_count();
+        let entity = cx.weak_entity();
         let code_block_actions = self.engine.code_block_actions.clone();
         let code_block_renderer = self.code_block_renderer.clone();
+        let has_older = self.has_older_messages;
+        let loading = self.loading_older_messages || self.engine.is_loading;
 
-        div()
-            .id("chat-messages-list")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.engine.scroll_handle)
-            .p_1()
-            .pb_4()
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_4()
-                    .when(self.has_older_messages, |list| {
-                        list.child(
+        list(self.message_list.clone(), move |row, window, cx| {
+            if row == 0 {
+                return div()
+                    .when(has_older, |row| {
+                        row.pb_4().child(
                             Button::new("chat-load-older")
                                 .label(t!("AiChat.load_older_messages").to_string())
                                 .ghost()
                                 .small()
-                                .disabled(self.loading_older_messages || self.engine.is_loading)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.load_older_messages(cx)),
-                                ),
+                                .disabled(loading)
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, _, cx| {
+                                        let _ = entity
+                                            .update(cx, |this, cx| this.load_older_messages(cx));
+                                    }
+                                }),
                         )
                     })
-                    .children(self.engine.messages.iter().map(|msg| {
-                        ChatMessageRenderer::render_message(
-                            msg,
-                            &code_block_actions,
-                            code_block_renderer.clone(),
-                            window,
-                            cx,
-                        )
-                    })),
-            )
+                    .into_any_element();
+            }
+
+            let Some(message) = entity
+                .upgrade()
+                .and_then(|panel| panel.read(cx).engine.messages.get(row - 1).cloned())
+            else {
+                return div().into_any_element();
+            };
+            div()
+                .w_full()
+                .pb_4()
+                .child(ChatMessageRenderer::render_message(
+                    &message,
+                    &code_block_actions,
+                    code_block_renderer.clone(),
+                    window,
+                    cx,
+                ))
+                .into_any_element()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p_1()
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2269,7 +2304,7 @@ impl Render for AiChatPanel {
                         )
                     },
                 )
-                .child(self.render_messages(window, cx))
+                .child(self.render_messages(cx))
                 .child(self.render_input(window, cx)),
         )
     }
@@ -2338,6 +2373,16 @@ fn chat_message_to_llm_message(msg: &ChatMessage) -> Message {
     message
 }
 
+fn prepend_history_page(
+    list: &MessageListState,
+    older: &mut Vec<ChatMessageUI>,
+    current: &mut Vec<ChatMessageUI>,
+) {
+    // The load button owns row 0. Inserting at row 1 moves existing message anchors.
+    list.splice(1..1, older.len());
+    older.append(current);
+}
+
 #[cfg(test)]
 // Test setup and assertions intentionally fail fast when an invariant is broken.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2345,6 +2390,25 @@ mod tests {
     use super::*;
 
     include!("completion_tests.rs");
+
+    #[test]
+    fn prepending_history_preserves_the_visible_message_and_offset() {
+        let list = MessageListState::new(3, ListAlignment::Bottom, px(240.));
+        list.scroll_to(ListOffset {
+            item_ix: 2,
+            offset_in_item: px(12.),
+        });
+        let make_message =
+            |id: &str| ChatMessageUI::tool_call(id, "test", 1, String::new(), String::new());
+        let mut current = vec![make_message("first"), make_message("visible")];
+        let visible_id = current[1].id.clone();
+        let mut older = vec![make_message("older")];
+        prepend_history_page(&list, &mut older, &mut current);
+        let anchor = list.logical_scroll_top();
+        assert_eq!(list.item_count(), older.len() + 1);
+        assert_eq!(anchor.offset_in_item, px(12.));
+        assert_eq!(older[anchor.item_ix - 1].id, visible_id);
+    }
 
     fn temp_storage() -> StorageManager {
         let path =

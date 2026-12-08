@@ -177,3 +177,13 @@ fn conflicts_restart_at_most_twice_across_the_entire_listing() {
         3
     );
 }
+
+#[test]
+fn sync_page_larger_than_response_budget_returns_a_network_error() {
+    let (_, mut body) = page(&["large"], None);
+    body["data"][0]["encryptedData"] = json!("X".repeat(5 * 1024 * 1024));
+    let (client, requests) = scripted_client(vec![(StatusCode::OK, body)]);
+    let result = smol::block_on(client.list_sync_data(None, None));
+    assert!(matches!(result, Err(CloudApiError::NetworkError(_))));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}

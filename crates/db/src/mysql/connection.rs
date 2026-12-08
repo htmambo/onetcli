@@ -378,6 +378,72 @@ impl MysqlDbConnection {
 
 #[async_trait]
 impl DbConnection for MysqlDbConnection {
+    async fn stream_table_export(
+        &self,
+        sql: &str,
+        sender: mpsc::Sender<crate::TableExportChunk>,
+    ) -> Result<(), DbError> {
+        use crate::table_export_stream::{
+            ExportBatch, TableExportChunk, TableExportValue, receiver_closed,
+        };
+
+        let mut guard = self.conn.lock().await;
+        let conn = guard.as_mut().ok_or(DbError::NotConnected)?;
+        let error = |e| DbError::query_with_source("table export failed", e);
+        let mut rows = tokio::select! {
+            _ = sender.closed() => return Err(receiver_closed()),
+            result = conn.exec_iter(sql, ()) => result.map_err(error)?,
+        };
+        let columns = rows
+            .columns()
+            .ok_or_else(|| DbError::Internal("Missing export columns".into()))?;
+        let header = columns
+            .iter()
+            .map(|column| {
+                QueryColumnMeta::new(
+                    column.name_str().into_owned(),
+                    format!("{:?}", column.column_type()),
+                )
+            })
+            .collect();
+        sender
+            .send(TableExportChunk::Columns(header))
+            .await
+            .map_err(|_| receiver_closed())?;
+        let mut batch = ExportBatch::default();
+        loop {
+            let row = tokio::select! {
+                _ = sender.closed() => return Err(receiver_closed()),
+                result = rows.next() => result.map_err(error)?,
+            };
+            let Some(row) = row else { break };
+            let values = (0..row.len())
+                .map(|index| match &row[index] {
+                    Value::NULL => TableExportValue::Null,
+                    Value::Int(value) => TableExportValue::Number(value.to_string()),
+                    Value::UInt(value) => TableExportValue::Number(value.to_string()),
+                    Value::Float(value) => TableExportValue::Number(value.to_string()),
+                    Value::Double(value) => TableExportValue::Number(value.to_string()),
+                    Value::Bytes(value) if row.columns_ref()[index].character_set() != 63 => {
+                        match std::str::from_utf8(value) {
+                            Ok(text) => TableExportValue::Text(text.to_owned()),
+                            Err(_) => TableExportValue::Binary(value.clone()),
+                        }
+                    }
+                    Value::Bytes(value) => TableExportValue::Binary(value.clone()),
+                    value => TableExportValue::Text(Self::extract_value(value).unwrap_or_default()),
+                })
+                .collect();
+            if let Some(chunk) = batch.push(values)? {
+                sender.send(chunk).await.map_err(|_| receiver_closed())?;
+            }
+        }
+        if let Some(chunk) = batch.take() {
+            sender.send(chunk).await.map_err(|_| receiver_closed())?;
+        }
+        Ok(())
+    }
+
     /// 事务状态由脚本里的 BEGIN/COMMIT/ROLLBACK 推导：
     /// 没有显式开启事务时无需在会话释放时再发一次 ROLLBACK。
     async fn has_active_transaction(&self) -> bool {

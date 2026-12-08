@@ -11,6 +11,7 @@
         </div>
         <button
           class="ghost-button rounded-2xl px-4 py-3 text-sm font-medium"
+          :disabled="loading"
           @click="loadData"
         >
           刷新数据
@@ -117,13 +118,13 @@
               查看全部同步项
             </RouterLink>
             <span class="status-neutral rounded-full px-3 py-1 text-xs font-medium">
-              有效 {{ activeItems.length }} 条
+              有效 {{ stats.total }} 条
             </span>
             <span
-              v-if="deletedItems.length > 0"
+              v-if="stats.deleted > 0"
               class="status-danger rounded-full px-3 py-1 text-xs font-medium"
             >
-              已软删除 {{ deletedItems.length }} 条
+              已软删除 {{ stats.deleted }} 条
             </span>
           </div>
         </div>
@@ -133,7 +134,7 @@
         </p>
 
         <div v-if="loading" class="mt-6 text-sm text-[var(--muted)]">读取中...</div>
-        <div v-else-if="activeItems.length === 0" class="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 text-sm text-[var(--muted)]">
+        <div v-else-if="previewItems.length === 0" class="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 text-sm text-[var(--muted)]">
           当前没有同步数据。
         </div>
         <div v-else class="mt-6 space-y-3">
@@ -155,7 +156,6 @@
             <div class="mt-3 flex flex-wrap gap-2 text-xs text-[var(--muted)]">
               <span>密钥版本：{{ formatKeyVersion(item.keyVersion) }}</span>
               <span>最后更新：{{ formatDate(item.updatedAt) }}</span>
-              <span v-if="item.deletedAt" class="text-[var(--danger)]">已软删除</span>
             </div>
             <div class="mt-4">
               <RouterLink
@@ -177,7 +177,7 @@ import { computed, onMounted, ref } from "vue";
 import StatCard from "@/components/StatCard.vue";
 import { ApiError, api } from "@/services/api";
 import { useAuthStore } from "@/stores/auth";
-import type { SyncConfig, SyncItem } from "@/types/api";
+import type { SyncConfig, SyncItemMetadata, SyncTypeSummary } from "@/types/api";
 import { getSyncItemTypeLabel, isSyncItemType } from "@/utils/syncItemType";
 import { formatKeyVersion, formatRecordVersion } from "@/utils/syncItemVersion";
 
@@ -185,24 +185,25 @@ const auth = useAuthStore();
 
 const loading = ref(false);
 const savingConfig = ref(false);
-const items = ref<SyncItem[]>([]);
+const previewItems = ref<SyncItemMetadata[]>([]);
+const summary = ref<SyncTypeSummary[]>([]);
 const config = ref<SyncConfig | null>(null);
 const keyVerification = ref("");
 const keyVersion = ref(1);
 const configMessage = ref("");
 const configError = ref("");
 
-const activeItems = computed(() => items.value.filter((item) => !item.deletedAt));
-const deletedItems = computed(() => items.value.filter((item) => Boolean(item.deletedAt)));
-
-const stats = computed(() => ({
-  total: activeItems.value.length,
-  connection: activeItems.value.filter((item) => isSyncItemType(item.dataType, "connection")).length,
-  workspace: activeItems.value.filter((item) => isSyncItemType(item.dataType, "workspace")).length,
-  credential: activeItems.value.filter((item) => isSyncItemType(item.dataType, "credential")).length,
-}));
-
-const previewItems = computed(() => activeItems.value.slice(0, 5));
+const stats = computed(() => {
+  const counts = { total: 0, deleted: 0, connection: 0, workspace: 0, credential: 0 };
+  for (const entry of summary.value) {
+    counts.total += entry.active;
+    counts.deleted += entry.deleted;
+    for (const type of ["connection", "workspace", "credential"] as const) {
+      if (isSyncItemType(entry.dataType, type)) counts[type] += entry.active;
+    }
+  }
+  return counts;
+});
 
 function formatDate(value: string) {
   return new Date(value).toLocaleString("zh-CN");
@@ -215,12 +216,14 @@ async function loadData() {
 
   try {
     const token = auth.token!;
-    const [nextConfig, nextItems] = await Promise.all([
+    const [nextConfig, nextSummary, nextPage] = await Promise.all([
       api.getSyncConfig(token),
-      api.listSyncItems(token),
+      api.getSyncSummary(token),
+      api.listSyncMetadata(token, { limit: 5, status: "active" }),
     ]);
     config.value = nextConfig;
-    items.value = nextItems;
+    summary.value = nextSummary;
+    previewItems.value = nextPage.data;
     keyVerification.value = nextConfig?.keyVerification ?? "";
     keyVersion.value = nextConfig?.keyVersion ?? 1;
   } catch (error) {

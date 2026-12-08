@@ -2132,6 +2132,10 @@ TableDataGrid:
     en: Data is loading; export is not available yet
     zh-CN: 数据加载中，暂无法导出
     zh-HK: 資料載入中，暫無法匯出
+  cancel_export:
+    en: Cancel export
+    zh-CN: 取消导出
+    zh-HK: 取消匯出
   select_export_directory:
     en: Select export directory
     zh-CN: 选择导出目录

@@ -6,18 +6,58 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  configure:
+    name: Validate release configuration
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version || steps.dispatch.outputs.version }}
+      public_keys: ${{ steps.tag.outputs.public_keys }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: github.event_name == 'push'
+        with:
+          node-version: 24
+      - name: Validate tag, binary version and trust roots
+        id: tag
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          OMNIHUB_RELEASE_PUBLIC_KEYS: ${{ vars.OMNIHUB_RELEASE_PUBLIC_KEYS }}
+        run: |
+          set -o pipefail
+          cargo metadata --no-deps --format-version 1 |
+            node scripts/sign-release.mjs check-config "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - name: Set manual build version
+        id: dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF_TYPE" == tag ]]; then
+            printf 'version=%s\n' "${REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            printf 'version=0.0.0-dev.%s\n' "$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.target }})
+    needs: configure
+    env:
+      OMNIHUB_VERSION: ${{ needs.configure.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,13 +82,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: ${{ matrix.target }}
-
-
       - name: Free disk space (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -102,17 +142,6 @@ jobs:
           restore-keys: |
             build-${{ matrix.target }}-
 
-      - name: Set environment variables
-        shell: bash
-        run: |
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VERSION="${{ github.ref_name }}"
-            VERSION="${VERSION#v}"
-            echo "OMNIHUB_VERSION=${VERSION}" >> "$GITHUB_ENV"
-          else
-            echo "OMNIHUB_VERSION=0.0.0-dev.$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          fi
-
       - name: Verify secrets are set
         shell: bash
         env:
@@ -130,6 +159,7 @@ jobs:
 
       - name: Build release binary
         env:
+          OMNIHUB_RELEASE_PUBLIC_KEYS: ${{ needs.configure.outputs.public_keys }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
           # TODO: 将以下 secrets 改名为 OMNIHUB_*（需用户先在 GitHub repo settings 更新 secret 名后，再改此处引用与 config.rs 的 ONETCLI 兼容分支）
@@ -139,8 +169,6 @@ jobs:
           ONETCLI_ALIPAY_QR_URL: ${{ secrets.ONETCLI_ALIPAY_QR_URL }}
           ONETCLI_PAYPAL_QR_URL: ${{ secrets.ONETCLI_PAYPAL_QR_URL }}
         run: cargo build --release -p main --target ${{ matrix.target }}
-
-
       - name: Clean build artifacts (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -184,45 +212,90 @@ jobs:
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
+          if-no-files-found: error
+          overwrite: true
 
       - name: Upload macOS DMG artifact
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: omnihub-${{ matrix.target }}.dmg
-          path: "*.dmg"
+          path: omnihub-${{ matrix.target }}.dmg
+          if-no-files-found: error
+          overwrite: true
 
-  release:
-    name: Create Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+  sign:
+    name: Sign release assets
+    needs: [configure, build]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    environment: release-signing
+    outputs:
+      artifact_id: ${{ steps.signed.outputs.artifact-id }}
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      OMNIHUB_RELEASE_PUBLIC_KEYS: ${{ needs.configure.outputs.public_keys }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
 
-      - name: Download all artifacts
+      - name: Download platform archives
         uses: actions/download-artifact@v4
         with:
+          pattern: omnihub-*
           path: artifacts
           merge-multiple: true
 
-      - name: List artifacts
-        run: ls -la artifacts/
-
-      - name: Generate checksums
+      - name: Sign required platform assets
+        env:
+          OMNIHUB_RELEASE_SIGNING_KEY: ${{ secrets.OMNIHUB_RELEASE_SIGNING_KEY }}
+          SIGNATURE_TTL_SECONDS: 31536000
         run: |
-          cd artifacts
-          sha256sum omnihub-* > sha256sums.txt
-          cat sha256sums.txt
+          expiry=$(($(date -u +%s) + SIGNATURE_TTL_SECONDS))
+          node scripts/sign-release.mjs sign-release "$RELEASE_TAG" artifacts "$expiry"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload signed release assets
+        id: signed
+        uses: actions/upload-artifact@v4
         with:
-          name: OmniHub ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            artifacts/omnihub-*.tar.gz
-            artifacts/omnihub-*.zip
-            artifacts/omnihub-*.dmg
-            artifacts/sha256sums.txt
+          name: signed-release
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    name: Verify and publish release
+    needs: [configure, sign]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          path: artifacts
+          merge-multiple: true
+      - name: Verify every asset and create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          OMNIHUB_RELEASE_PUBLIC_KEYS: ${{ needs.configure.outputs.public_keys }}
+        run: |
+          files="$(node scripts/sign-release.mjs verify-release "$RELEASE_TAG" artifacts)"
+          mapfile -t assets <<< "$files"
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
+            --title "OmniHub $RELEASE_TAG" "${assets[@]}"

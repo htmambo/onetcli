@@ -104,6 +104,74 @@ impl SqliteDbConnection {
         })
     }
 
+    fn stream_export_rows(
+        conn: &Connection,
+        sql: &str,
+        sender: &mpsc::Sender<crate::TableExportChunk>,
+    ) -> Result<(), DbError> {
+        use crate::table_export_stream::{
+            ExportBatch, TableExportChunk, TableExportValue, receiver_closed,
+        };
+        let error = |e| DbError::query_with_source("table export failed", e);
+        let mut stmt = conn.prepare(sql).map_err(error)?;
+        if !stmt.readonly() || stmt.column_count() == 0 {
+            return Err(DbError::Internal("Expected a read-only table query".into()));
+        }
+        let columns = stmt.columns();
+        let column_count = columns.len();
+        let header = columns
+            .iter()
+            .map(|column| {
+                QueryColumnMeta::new(
+                    column.name().to_owned(),
+                    column.decl_type().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        let send = |chunk| sender.blocking_send(chunk).map_err(|_| receiver_closed());
+        send(TableExportChunk::Columns(header))?;
+        let mut batch = ExportBatch::default();
+        let mut rows = stmt.query([]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            if sender.is_closed() {
+                return Err(receiver_closed());
+            }
+            let values = (0..column_count)
+                .map(|index| {
+                    Ok(match row.get_ref(index).map_err(error)? {
+                        ValueRef::Null => TableExportValue::Null,
+                        ValueRef::Integer(value) => TableExportValue::Number(value.to_string()),
+                        ValueRef::Real(value) if value == f64::INFINITY => {
+                            TableExportValue::Number("9.0e999".into())
+                        }
+                        ValueRef::Real(value) if value == f64::NEG_INFINITY => {
+                            TableExportValue::Number("-9.0e999".into())
+                        }
+                        ValueRef::Real(value) => TableExportValue::Number(format!("{value:?}")),
+                        ValueRef::Text(value) => TableExportValue::Text(
+                            std::str::from_utf8(value)
+                                .map_err(|error| {
+                                    DbError::query_with_source(
+                                        "invalid UTF-8 in SQLite text column",
+                                        error,
+                                    )
+                                })?
+                                .to_owned(),
+                        ),
+                        ValueRef::Blob(value) => TableExportValue::Binary(value.to_vec()),
+                    })
+                })
+                .collect::<Result<_, DbError>>()?;
+            if let Some(chunk) = batch.push(values)? {
+                send(chunk)?;
+            }
+        }
+        if let Some(chunk) = batch.take() {
+            send(chunk)?;
+        }
+        Ok(())
+    }
+
     fn execute_statement(
         conn: &Connection,
         sql: &str,
@@ -493,6 +561,33 @@ impl DbConnection for SqliteDbConnection {
         })??;
 
         Ok(result)
+    }
+
+    async fn stream_table_export(
+        &self,
+        sql: &str,
+        sender: mpsc::Sender<crate::TableExportChunk>,
+    ) -> Result<(), DbError> {
+        let sql = sql.to_owned();
+        let connection = Arc::clone(&self.connection);
+        spawn_blocking(move || {
+            let guard = connection
+                .lock()
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+            let conn = guard.as_ref().ok_or(DbError::NotConnected)?;
+            let cancel = sender.clone();
+            const CANCEL_CHECK_OPS: i32 = 1_000;
+            let error = |e| DbError::query_with_source("table export failed", e);
+            conn.progress_handler(CANCEL_CHECK_OPS, Some(move || cancel.is_closed()))
+                .map_err(error)?;
+            let result = Self::stream_export_rows(conn, &sql, &sender);
+            let clear = conn
+                .progress_handler(0, None::<fn() -> bool>)
+                .map_err(error);
+            result.and(clear)
+        })
+        .await
+        .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
     async fn current_database(&self) -> Result<Option<String>, DbError> {

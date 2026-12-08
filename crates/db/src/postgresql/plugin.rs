@@ -1234,7 +1234,7 @@ impl DatabasePlugin for PostgresPlugin {
                     WHERE c.conrelid = a.attrelid \
                     AND a.attnum = ANY(c.conkey) \
                     AND c.contype = 'p' \
-                ) AS is_primary \
+                ) AS is_primary, COALESCE(to_jsonb(a)->>'attgenerated', '') <> '' AS is_generated \
             FROM pg_attribute a \
             LEFT JOIN pg_attrdef d ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
             JOIN pg_class t ON a.attrelid = t.oid \
@@ -1272,6 +1272,10 @@ impl DatabasePlugin for PostgresPlugin {
                             .and_then(|v| v.clone())
                             .map(|v| v == "t" || v == "true" || v == "1")
                             .unwrap_or(false),
+                        is_generated: matches!(
+                            row.get(5).and_then(Option::as_deref),
+                            Some("t" | "true")
+                        ),
                         default_value: row.get(3).and_then(|v| v.clone()),
                         comment: None,
                         charset: None,
@@ -2785,6 +2789,7 @@ mod tests {
                     data_type: "INTEGER".to_string(),
                     is_nullable: false,
                     is_primary_key: true,
+                    is_generated: false,
                     default_value: None,
                     comment: None,
                     charset: None,
@@ -2796,6 +2801,7 @@ mod tests {
                     data_type: "TEXT".to_string(),
                     is_nullable: true,
                     is_primary_key: false,
+                    is_generated: false,
                     default_value: None,
                     comment: None,
                     charset: None,

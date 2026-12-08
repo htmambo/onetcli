@@ -21,6 +21,19 @@ impl StartupTiming {
         tracing::info!(target: "startup_timing", stage, stage_ms, total_ms, "Startup stage completed");
         self.previous = now;
     }
+
+    pub(crate) fn started_at(&self) -> Instant {
+        self.started
+    }
+}
+
+pub(crate) fn main_view_rendered(started: Instant) {
+    tracing::info!(
+        target: "startup_timing",
+        stage = "main_view_first_render",
+        total_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "Main view render completed"
+    );
 }
 
 fn elapsed_ms(started: Instant, previous: Instant, now: Instant) -> (f64, f64) {

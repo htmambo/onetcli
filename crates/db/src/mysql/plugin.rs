@@ -1415,7 +1415,7 @@ impl DatabasePlugin for MySqlPlugin {
     ) -> Result<Vec<ColumnInfo>> {
         let sql = format!(
             "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT, \
-             CHARACTER_SET_NAME, COLLATION_NAME \
+             CHARACTER_SET_NAME, COLLATION_NAME, EXTRA \
              FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
              ORDER BY ORDINAL_POSITION",
@@ -1447,6 +1447,10 @@ impl DatabasePlugin for MySqlPlugin {
                             .and_then(|v| v.clone())
                             .map(|v| v == "PRI")
                             .unwrap_or(false),
+                        is_generated: row.get(8).and_then(Option::as_deref).is_some_and(|extra| {
+                            extra.contains("VIRTUAL GENERATED")
+                                || extra.contains("STORED GENERATED")
+                        }),
                         default_value: row.get(4).and_then(|v| v.clone()),
                         comment: row.get(5).and_then(|v| v.clone()),
                         charset: row.get(6).and_then(|v| v.clone()),
@@ -4014,6 +4018,7 @@ mod tests {
             data_type: data_type.to_string(),
             is_nullable: true,
             is_primary_key: false,
+            is_generated: false,
             default_value: None,
             comment: None,
             charset: None,

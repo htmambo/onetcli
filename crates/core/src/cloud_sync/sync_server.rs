@@ -17,6 +17,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, info};
 use url::Url;
 
+// The server caps a full sync page at 4 MiB before the response envelope.
+const SYNC_ITEMS_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
+const SMALL_RESPONSE_BYTES: u64 = 256 * 1024;
+
 /// sync_server 客户端配置
 #[derive(Debug, Clone)]
 pub struct SyncServerConfig {
@@ -420,6 +424,7 @@ impl SyncServerClient {
     ) -> Result<(StatusCode, Vec<u8>), CloudApiError> {
         let method = request.method().clone();
         let uri = request.uri().to_string();
+        let is_sync_item_response = request.uri().path().contains("/api/v1/sync/items");
 
         debug!("[sync_server] request start: {} {}", method, uri);
 
@@ -432,13 +437,28 @@ impl SyncServerClient {
         })?;
 
         let status = response.status();
-        let mut body = response.into_body();
+        let budget = if status.is_success() && is_sync_item_response {
+            SYNC_ITEMS_RESPONSE_BYTES
+        } else {
+            SMALL_RESPONSE_BYTES
+        };
         let mut bytes = Vec::new();
-        body.read_to_end(&mut bytes).await.map_err(|error| {
-            CloudApiError::NetworkError(
-                t!("CloudSync.read_response_failed", error = error.to_string()).to_string(),
-            )
-        })?;
+        response
+            .into_body()
+            .take(budget + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| {
+                CloudApiError::NetworkError(
+                    t!("CloudSync.read_response_failed", error = error.to_string()).to_string(),
+                )
+            })?;
+        if bytes.len() as u64 > budget {
+            let error = format!("response exceeds {budget} bytes");
+            return Err(CloudApiError::NetworkError(
+                t!("CloudSync.read_response_failed", error = error).to_string(),
+            ));
+        }
 
         debug!(
             "[sync_server] request done: {} {} -> {}",

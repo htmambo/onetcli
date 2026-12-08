@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::home_tab::{HomePage, NewConnectionShortcut, OpenConnectionQuickOpen};
 use crate::saved_connection_picker::TabBarSavedConnectionPicker;
@@ -59,10 +59,10 @@ use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable, h_flex, v_flex}
 use one_core::RunningState;
 use one_core::llm::manager::GlobalProviderState;
 use one_core::storage::ActiveConnections;
-use one_core::tab_container::{
-    TabContainer, TabContainerEvent, TabContainerState, TabContentRegistry, TabItem,
+use one_core::tab_container::{TabContainer, TabContainerEvent, TabContentRegistry, TabItem};
+use one_core::tab_persistence::{
+    SavedTabState, save_tab_state, schedule_save, spawn_save_tab_state,
 };
-use one_core::tab_persistence::{save_tab_state, schedule_save, spawn_save_tab_state};
 use one_core::utils::debouncer::Debouncer;
 use rust_i18n::t;
 use terminal_view::with_recovery_snapshot_overrides;
@@ -334,8 +334,9 @@ pub fn init(cx: &mut App) -> AppSettings {
 
 pub struct OmniHubApp {
     tab_container: Entity<TabContainer>,
-    last_layout_state: Option<TabContainerState>,
-    last_background_recovery_state: Option<Arc<TabContainerState>>,
+    first_render_started_at: Option<Instant>,
+    last_layout_state: Option<SavedTabState>,
+    last_background_recovery_state: Option<SavedTabState>,
     _save_layout_task: Option<Task<()>>,
     _background_recovery_task: Option<Task<()>>,
     pending_window_bounds: Option<SavedWindowBounds>,
@@ -347,7 +348,7 @@ pub struct OmniHubApp {
 const WINDOW_BOUNDS_SAVE_DEBOUNCE_MS: u64 = 300;
 
 impl OmniHubApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, started_at: Instant) -> Self {
         cx.set_global(GlobalMainWindowHandle {
             window_handle: window.window_handle(),
         });
@@ -581,6 +582,7 @@ impl OmniHubApp {
 
         let mut this = Self {
             tab_container,
+            first_render_started_at: Some(started_at),
             last_layout_state: None,
             last_background_recovery_state: None,
             _save_layout_task: None,
@@ -625,25 +627,33 @@ impl OmniHubApp {
                     .timer(Duration::from_secs(BACKGROUND_RECOVERY_SAVE_INTERVAL_SECS))
                     .await;
 
-                let keep_running = this
-                    .update(cx, |this, cx| {
-                        this.save_background_recovery_state(cx);
-                        true
-                    })
-                    .unwrap_or(false);
-
-                if !keep_running {
+                let Ok(pending) =
+                    this.update(cx, |this, cx| this.save_background_recovery_state(cx))
+                else {
+                    break;
+                };
+                if let Some(write) = pending
+                    && let Some(saved) = write.await
+                    && this
+                        .update(cx, |this, _| {
+                            this.last_background_recovery_state = Some(saved);
+                        })
+                        .is_err()
+                {
                     break;
                 }
             }
         }));
     }
 
-    fn save_background_recovery_state(&mut self, cx: &mut Context<Self>) {
+    fn save_background_recovery_state(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Option<SavedTabState>>> {
         // 关闭确认框已确认后容器会被强制清空，此后不再后台保存，
         // 避免空状态覆盖关闭前落盘的恢复快照。
         if one_core::tab_persistence::tab_state_saves_suspended() {
-            return;
+            return None;
         }
 
         let state = Arc::new(with_recovery_snapshot_overrides(
@@ -653,14 +663,15 @@ impl OmniHubApp {
             |cx| self.tab_container.read(cx).dump(cx),
         ));
 
-        if self.last_background_recovery_state.as_deref() == Some(state.as_ref()) {
-            return;
+        if self
+            .last_background_recovery_state
+            .as_ref()
+            .is_some_and(|saved| saved.matches_current(&state))
+        {
+            return None;
         }
 
-        // 序列化 + 写盘交给后台；Arc 同时留在本结构里做下次比较，避免大状态再克隆一份。
-        // 写失败只记日志（见 spawn_save_tab_state），下一次状态变化会重新写入。
-        spawn_save_tab_state(state.clone(), cx).detach();
-        self.last_background_recovery_state = Some(state);
+        Some(spawn_save_tab_state(state, cx))
     }
 
     fn stage_window_bounds(&mut self, next_bounds: SavedWindowBounds) -> bool {
@@ -1009,7 +1020,7 @@ impl Render for OmniHubApp {
             Some(px(GLOBAL_STATUS_BAR_HEIGHT)),
         );
 
-        div()
+        let content = div()
             .size_full()
             .relative()
             .bg(cx.theme().transparent)
@@ -1028,7 +1039,11 @@ impl Render for OmniHubApp {
             )
             .children(sheet_layer)
             .children(dialog_layer)
-            .children(notification_layer)
+            .children(notification_layer);
+        if let Some(started_at) = self.first_render_started_at.take() {
+            crate::startup_timing::main_view_rendered(started_at);
+        }
+        content
     }
 }
 

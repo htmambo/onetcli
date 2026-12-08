@@ -12,13 +12,13 @@ pub(crate) mod bounded;
 mod custom_api;
 mod dialog;
 pub(crate) mod download;
-mod extract;
+pub(crate) mod extract;
 mod github_release;
 mod install;
 mod network;
 pub(crate) mod release_auth;
 pub(crate) mod trust;
-mod util;
+pub(crate) mod util;
 
 use custom_api::{
     fetch_update_info, select_download_url, select_fallback_download_url, select_sha256,

@@ -27,6 +27,7 @@ rust_xlsxwriter.workspace = true
 rust-i18n.workspace = true
 json5.workspace = true
 regex.workspace = true
+tempfile = "3"
 [dev-dependencies]
 proptest = { workspace = true }
 zip = "6.0.0"

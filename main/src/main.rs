@@ -64,7 +64,7 @@ fn main() {
                 app_init::init_window_systems(window, cx);
                 startup.stage("window_systems");
                 update::schedule_update_check(window, cx);
-                let view = cx.new(|cx| OmniHubApp::new(window, cx));
+                let view = cx.new(|cx| OmniHubApp::new(window, cx, startup.started_at()));
                 startup.stage("main_view");
                 let root = cx.new(|cx| Root::new(view, window, cx));
                 startup.stage("root_view_ready");

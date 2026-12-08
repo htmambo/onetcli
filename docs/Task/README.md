@@ -4,6 +4,7 @@
 
 ## 活跃任务 (Active)
 
+- [发布安全与性能优化实施计划](Active/PROJECT_OPTIMIZATION_FOLLOWUP_PLAN.md)
 - 📋 [项目深度审计整改与优化实施计划](Active/PROJECT_AUDIT_REMEDIATION_PLAN.md) - 2026-12-06历史审计清单；2026-12-07增量实施与验收以本轮交付报告为准，旧勾选不代表现状。
 
 ## 已完成任务 (Archive)

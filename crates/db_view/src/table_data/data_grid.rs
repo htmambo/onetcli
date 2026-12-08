@@ -28,7 +28,7 @@ use crate::table_data::filter_types::IdentifierQuote;
 use crate::table_data::results_delegate::{EditorTableDelegate, RowChange};
 use chrono::Local;
 use db::{
-    ColumnInfo, ExecOptions, GlobalDbState, IndexInfo, QueryResult, SqlResult, TableCellChange,
+    ColumnInfo, ExecOptions, GlobalDbState, IndexInfo, SqlResult, TableCellChange,
     TableDataRequest, TableRowChange, TableSaveRequest,
 };
 use gpui_component::button::ButtonVariants;
@@ -39,7 +39,13 @@ use one_core::popup_window::{PopupWindowOptions, open_popup_window};
 use one_core::tab_container::TabContainer;
 use one_core::utils::debouncer::Debouncer;
 use one_ui::edit_table::ColumnSort;
-use std::path::PathBuf;
+
+use super::page_load::PageLoad;
+
+#[path = "grid_export.rs"]
+mod grid_export;
+#[path = "grid_page.rs"]
+mod grid_page;
 
 #[cfg(test)]
 use db::DbManager;
@@ -234,6 +240,9 @@ pub struct TableDataInfo {
     pub current_page: usize,
     pub page_size: usize,
     pub total_count: usize,
+    count_known: bool,
+    has_next_page: bool,
+    page_load: PageLoad,
     pub duration: u128,
     pub current_sql: String,
     pub columns: Vec<ColumnInfo>,
@@ -247,6 +256,9 @@ impl Default for TableDataInfo {
             current_page: 1,
             page_size: 500,
             total_count: 0,
+            count_known: false,
+            has_next_page: false,
+            page_load: PageLoad::default(),
             duration: 0,
             current_sql: String::new(),
             columns: vec![],
@@ -268,6 +280,8 @@ enum ExportFormat {
     Csv,
     InsertSql,
 }
+
+const MAX_XLSX_EXPORT_ROWS: usize = 100_000;
 
 #[derive(Clone)]
 enum ReloadAction {
@@ -341,6 +355,12 @@ fn build_export_bytes(
 }
 
 fn build_xlsx_bytes(rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
+    if rows.len() > MAX_XLSX_EXPORT_ROWS {
+        return Err(format!(
+            "XLSX export is limited to {} rows; use CSV or SQL for larger exports",
+            MAX_XLSX_EXPORT_ROWS
+        ));
+    }
     let mut workbook = Workbook::new();
     let worksheet = workbook.add_worksheet();
 
@@ -385,12 +405,13 @@ pub struct DataGrid {
     is_large_text_editor_sidebar_open: bool,
     /// 自身实体弱引用，用于异步回调中更新状态
     self_entity: Option<gpui::WeakEntity<Self>>,
+    export: std::rc::Rc<std::cell::RefCell<Option<tokio_util::sync::CancellationToken>>>,
 }
 
 impl DataGrid {
     pub fn new(config: DataGridConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editable = config.editable;
         let is_table_data = config.usage == DataGridUsage::TableData;
+        let editable = config.editable && !is_table_data;
         let database_type = config.database_type;
         let table_name = config.table_name.clone();
         let data_grid_handle = cx.entity().downgrade();
@@ -441,6 +462,7 @@ impl DataGrid {
             column_visibility_loaded: false,
             is_large_text_editor_sidebar_open: false,
             self_entity: Some(data_grid_handle),
+            export: Default::default(),
         };
         result.bind_table_event(window, cx);
         if is_table_data {
@@ -620,9 +642,10 @@ impl DataGrid {
         }
 
         self.config.editable = editable;
+        let effective_editable = self.can_edit(cx);
         self.table.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
-            delegate.set_editable(editable);
+            delegate.set_editable(effective_editable);
             if !editable {
                 delegate.clear_changes();
             }
@@ -630,6 +653,12 @@ impl DataGrid {
             cx.notify();
         });
         cx.notify();
+    }
+
+    fn can_edit(&self, cx: &App) -> bool {
+        self.config.editable
+            && (self.config.usage == DataGridUsage::SqlResult
+                || self.table_data_info.read(cx).page_load.metadata_ready())
     }
 
     pub(crate) fn apply_column_sort(
@@ -737,194 +766,6 @@ impl DataGrid {
     }
 
     // ========== 数据加载 ==========
-
-    fn load_data_with_clauses(&self, page: usize, cx: &mut App) {
-        let global_state = cx.global::<GlobalDbState>().clone();
-        let connection_id = self.config.connection_id.clone();
-        let table_name = self.config.table_name.clone();
-        let database_name = self.config.database_name.clone();
-        let schema_name = self.config.schema_name.clone();
-        let table = self.table.clone();
-        let table_data_info = self.table_data_info.clone();
-        let where_clause = self.filter_editor.read(cx).get_where_clause(cx);
-        let order_by_clause = self.filter_editor.read(cx).get_order_by_clause(cx);
-        let filter_editor = self.filter_editor.clone();
-        let page_size = self.table_data_info.read(cx).page_size;
-        let data_grid_entity = self.self_entity.clone();
-        let vis_key = format!(
-            "column_visibility:{}:{}:{}",
-            self.config.connection_id, self.config.database_name, self.config.table_name
-        );
-
-        tracing::info!(
-            has_filter = !where_clause.is_empty(),
-            has_sort = !order_by_clause.is_empty(),
-            page,
-            page_size,
-            "Loading table data"
-        );
-
-        self.table.update(cx, |state, cx| {
-            state.delegate_mut().set_loading(true);
-            cx.notify();
-        });
-
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            let mut request = TableDataRequest::new(&database_name, &table_name)
-                .with_page(page, page_size)
-                .with_where_clause(where_clause.clone())
-                .with_order_by_clause(order_by_clause.clone());
-
-            if let Some(schema) = schema_name.clone() {
-                request = request.with_schema(schema);
-            }
-
-            let result = global_state
-                .query_table_data(cx, connection_id.clone(), request)
-                .await;
-            let columns_info = global_state
-                .list_columns(cx, connection_id, database_name, schema_name, table_name)
-                .await;
-
-            match (result, columns_info) {
-                (Err(err), _) => {
-                    tracing::error!("Loading table data failed");
-                    cx.update(|cx| {
-                        table_data_info.update(cx, |info, cx| {
-                            info.error_message =
-                                Some(t!("TableDataGrid.load_data_failed", error = err).to_string());
-                            cx.notify();
-                        });
-                        table.update(cx, |state, cx| {
-                            state.delegate_mut().set_loading(false);
-                            state.delegate_mut().update_data(vec![], vec![], vec![], cx);
-                            state.refresh(cx);
-                        });
-                    })
-                }
-                (Ok(response), columns_info_result) => {
-                    let query_result = response.query_result;
-
-                    let (columns, rows, rowids) =
-                        if query_result.columns.first().map(|c| c.as_str()) == Some("__rowid__") {
-                            let columns: Vec<Column> = query_result
-                                .columns
-                                .iter()
-                                .skip(1)
-                                .map(|col| Column::new(col.clone(), col.clone()))
-                                .collect();
-                            let mut rowids = Vec::new();
-                            let rows: Vec<Vec<Option<String>>> = query_result
-                                .rows
-                                .into_iter()
-                                .map(|row| {
-                                    // 保持既有语义：首列作为 rowid，且不出现在可见列中。
-                                    let mut cells = row.into_iter();
-                                    if let Some(first) = cells.next() {
-                                        rowids.push(first.unwrap_or_default());
-                                    }
-                                    cells.collect()
-                                })
-                                .collect();
-                            (columns, rows, rowids)
-                        } else {
-                            let columns: Vec<Column> = query_result
-                                .columns
-                                .iter()
-                                .map(|col| Column::new(col.clone(), col.clone()))
-                                .collect();
-                            // 行数据由表格接管，避免每个单元格再克隆一次。
-                            let rows = query_result.rows;
-                            (columns, rows, Vec::new())
-                        };
-
-                    let column_meta = match columns_info_result {
-                        Ok(cols) => cols,
-                        Err(_) => query_result
-                            .column_meta
-                            .iter()
-                            .filter(|meta| meta.name != "__rowid__")
-                            .map(|meta| ColumnInfo {
-                                name: meta.name.clone(),
-                                data_type: meta.db_type.clone(),
-                                is_nullable: meta.nullable,
-                                is_primary_key: false,
-                                default_value: None,
-                                comment: None,
-                                charset: None,
-                                collation: None,
-                                enum_values: None,
-                            })
-                            .collect(),
-                    };
-
-                    cx.update(|cx| {
-                        table_data_info.update(cx, |info, cx| {
-                            info.total_count = response.total_count;
-                            info.current_sql = query_result.sql.clone();
-                            info.duration = response.duration;
-                            info.current_page = response.page;
-                            info.columns = column_meta.clone();
-                            info.index_infos = vec![];
-                            info.error_message = None;
-                            cx.notify();
-                        });
-                    });
-
-                    cx.update(|cx| {
-                        filter_editor.update(cx, |editor, cx| {
-                            editor.set_schema(
-                                TableSchema {
-                                    columns: column_meta.clone(),
-                                },
-                                cx,
-                            );
-                        });
-
-                        // 加载并应用列可见性配置
-                        let storage = cx.try_global::<one_core::storage::GlobalStorageState>();
-                        let hidden_columns: HashSet<SharedString> = if let Some(storage) = storage {
-                            if let Some(kv_repo) = storage
-                                .storage
-                                .get::<one_core::storage::KeyValueRepository>()
-                            {
-                                if let Ok(Some(value)) = kv_repo.get_by_key(&vis_key) {
-                                    if let Ok(hidden) = serde_json::from_str::<Vec<String>>(&value)
-                                    {
-                                        hidden.into_iter().map(SharedString::from).collect()
-                                    } else {
-                                        HashSet::new()
-                                    }
-                                } else {
-                                    HashSet::new()
-                                }
-                            } else {
-                                HashSet::new()
-                            }
-                        } else {
-                            HashSet::new()
-                        };
-
-                        if let Some(dg) = data_grid_entity.as_ref().and_then(|e| e.upgrade()) {
-                            dg.update(cx, |grid: &mut DataGrid, _cx| {
-                                grid.hidden_columns = hidden_columns.clone();
-                                grid.column_visibility_loaded = true;
-                            });
-                        }
-                        table.update(cx, |state, cx| {
-                            state.delegate_mut().set_loading(false);
-                            state.delegate_mut().set_column_meta(column_meta);
-                            state.delegate_mut().update_data(columns, rows, rowids, cx);
-                            state.delegate_mut().apply_order_by_clause(&order_by_clause);
-                            state.delegate_mut().update_visible_columns(&hidden_columns);
-                            state.refresh(cx);
-                        });
-                    });
-                }
-            }
-        })
-        .detach();
-    }
 
     fn handle_refresh(&self, cx: &mut App) {
         match self.config.usage {
@@ -1042,260 +883,6 @@ impl DataGrid {
         );
     }
 
-    fn export_result_set(
-        &self,
-        scope: ExportScope,
-        format: ExportFormat,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if self.table.read(cx).delegate().is_loading() {
-            window.push_notification(t!("TableDataGrid.export_loading").to_string(), cx);
-            return;
-        }
-
-        let usage = self.config.usage.clone();
-        let connection_id = self.config.connection_id.clone();
-        let database_name = self.config.database_name.clone();
-        let schema_name = self.config.schema_name.clone();
-        let table_name = self.config.table_name.clone();
-        let current_page = self.table_data_info.read(cx).current_page;
-        let total_count = self.table_data_info.read(cx).total_count;
-        let where_clause = self.filter_editor.read(cx).get_where_clause(cx);
-        let order_by_clause = self.filter_editor.read(cx).get_order_by_clause(cx);
-        let table = self.table.clone();
-        let metadata = self.table.read(cx).delegate().get_table_metadata();
-        let window_id = cx.active_window();
-        let global_state = cx.global::<GlobalDbState>().clone();
-        let prompt_future = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            multiple: false,
-            directories: true,
-            prompt: Some(t!("TableDataGrid.select_export_directory").into()),
-        });
-
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            let output_dir: PathBuf = match prompt_future.await {
-                Ok(Ok(Some(paths))) => match paths.first() {
-                    Some(path) => path.clone(),
-                    None => return,
-                },
-                _ => return,
-            };
-
-            let export_payload = match scope {
-                ExportScope::CurrentPage => Self::collect_visible_rows(&table, cx),
-                ExportScope::All => match usage {
-                    DataGridUsage::TableData => {
-                        if total_count == 0 {
-                            None
-                        } else {
-                            let mut request = TableDataRequest::new(&database_name, &table_name)
-                                .with_page(1, total_count)
-                                .with_where_clause(where_clause)
-                                .with_order_by_clause(order_by_clause);
-
-                            if let Some(schema) = schema_name.clone() {
-                                request = request.with_schema(schema);
-                            }
-
-                            match global_state
-                                .query_table_data(cx, connection_id.clone(), request)
-                                .await
-                            {
-                                Ok(response) => {
-                                    let query_result = response.query_result;
-                                    let (columns, rows) =
-                                        Self::normalize_query_result(query_result);
-                                    Some((columns, rows))
-                                }
-                                Err(error) => {
-                                    let _ = cx.update(|cx| {
-                                        if let Some(window_id) = window_id {
-                                            let _ = cx.update_window(
-                                                window_id,
-                                                |_entity, window, cx| {
-                                                    window.push_notification(
-                                                        t!(
-                                                            "TableDataGrid.export_failed",
-                                                            error = error
-                                                        )
-                                                        .to_string(),
-                                                        cx,
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    DataGridUsage::SqlResult => Self::collect_visible_rows(&table, cx),
-                },
-            };
-
-            let Some((columns, rows)) = export_payload else {
-                let _ = cx.update(|cx| {
-                    if let Some(window_id) = window_id {
-                        let _ = cx.update_window(window_id, |_entity, window, cx| {
-                            window.push_notification(
-                                t!("TableDataGrid.no_data_to_export").to_string(),
-                                cx,
-                            );
-                        });
-                    }
-                });
-                return;
-            };
-
-            let bytes = match build_export_bytes(format, rows, columns.clone(), metadata.clone()) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => {
-                    let _ = cx.update(|cx| {
-                        if let Some(window_id) = window_id {
-                            let _ = cx.update_window(window_id, |_entity, window, cx| {
-                                window.push_notification(
-                                    t!("TableDataGrid.no_data_to_export").to_string(),
-                                    cx,
-                                );
-                            });
-                        }
-                    });
-                    return;
-                }
-                Err(error) => {
-                    let _ = cx.update(|cx| {
-                        if let Some(window_id) = window_id {
-                            let _ = cx.update_window(window_id, |_entity, window, cx| {
-                                window.push_notification(
-                                    t!("TableDataGrid.export_failed", error = error).to_string(),
-                                    cx,
-                                );
-                            });
-                        }
-                    });
-                    return;
-                }
-            };
-
-            let base_name = if table_name.is_empty() {
-                "result_set"
-            } else {
-                table_name.as_str()
-            };
-            let scope_suffix = match scope {
-                ExportScope::All => "all".to_string(),
-                ExportScope::CurrentPage => format!("page-{}", current_page),
-            };
-            let now = Local::now();
-            let datetime_str = now.format("%Y-%m-%d_%H-%M-%S").to_string();
-            let prefix = if database_name.is_empty() {
-                base_name.to_string()
-            } else {
-                format!("{}_{}", database_name, base_name)
-            };
-            let filename = format!(
-                "{}_{}_{}.{}",
-                prefix,
-                scope_suffix,
-                datetime_str,
-                format.extension()
-            );
-            let full_path = output_dir.join(filename);
-            let full_path_for_write = full_path.clone();
-
-            let write_result = cx
-                .background_spawn(async move { std::fs::write(&full_path_for_write, bytes) })
-                .await;
-
-            let _ = cx.update(|cx| {
-                if let Some(window_id) = window_id {
-                    let _ = cx.update_window(window_id, |_entity, window, cx| match write_result {
-                        Ok(()) => {
-                            window.push_notification(
-                                t!("TableDataGrid.export_complete", path = full_path.display())
-                                    .to_string(),
-                                cx,
-                            );
-                        }
-                        Err(error) => {
-                            window.push_notification(
-                                t!("TableDataGrid.export_failed", error = error).to_string(),
-                                cx,
-                            );
-                        }
-                    });
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn collect_visible_rows(
-        table: &Entity<EditTableState<EditorTableDelegate>>,
-        cx: &AsyncApp,
-    ) -> Option<(Vec<SharedString>, Vec<Vec<Option<String>>>)> {
-        table.read_with(cx, |table_state, _cx| {
-            let delegate = table_state.delegate();
-            let row_count = delegate.filtered_row_count();
-            if row_count == 0 {
-                return None;
-            }
-
-            let mut row_indices = Vec::with_capacity(row_count);
-            for display_row in 0..row_count {
-                let Some(actual_row) = delegate.resolve_display_row(display_row) else {
-                    continue;
-                };
-                if delegate.is_deleted_row(actual_row) {
-                    continue;
-                }
-                row_indices.push(actual_row);
-            }
-
-            let rows = delegate.get_rows_data(&row_indices);
-            if rows.is_empty() {
-                return None;
-            }
-
-            let columns = delegate
-                .columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect();
-
-            Some((columns, rows))
-        })
-    }
-
-    fn normalize_query_result(
-        query_result: QueryResult,
-    ) -> (Vec<SharedString>, Vec<Vec<Option<String>>>) {
-        if query_result.columns.first().map(|name| name.as_str()) == Some("__rowid__") {
-            let columns = query_result
-                .columns
-                .into_iter()
-                .skip(1)
-                .map(SharedString::from)
-                .collect();
-            let rows = query_result
-                .rows
-                .into_iter()
-                .map(|row| row.into_iter().skip(1).collect())
-                .collect();
-            (columns, rows)
-        } else {
-            let columns = query_result
-                .columns
-                .into_iter()
-                .map(SharedString::from)
-                .collect();
-            (columns, query_result.rows)
-        }
-    }
-
     fn load_data_with_sql(&self, sql: String, cx: &mut App) {
         let global_state = cx.global::<GlobalDbState>().clone();
         let connection_id = self.config.connection_id.clone();
@@ -1374,16 +961,8 @@ impl DataGrid {
 
     fn handle_next_page(&self, window: &mut Window, cx: &mut App) {
         let info = self.table_data_info.read(cx);
-        let page = info.current_page;
-        let total = info.total_count;
-        let page_size = info.page_size;
-
-        if page_size == 0 {
-            return;
-        }
-        let total_pages = total.div_ceil(page_size);
-        if page < total_pages {
-            self.request_reload_action(ReloadAction::LoadPage(page + 1), window, cx);
+        if info.has_next_page {
+            self.request_reload_action(ReloadAction::LoadPage(info.current_page + 1), window, cx);
         }
     }
 
@@ -1417,10 +996,15 @@ impl DataGrid {
     }
 
     fn handle_add_row(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.table.update(cx, |state, cx| state.add_row(window, cx));
+        if self.can_edit(cx) {
+            self.table.update(cx, |state, cx| state.add_row(window, cx));
+        }
     }
 
     fn handle_delete_row(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit(cx) {
+            return;
+        }
         self.table.update(cx, |state, cx| {
             // 优先使用多选区对应的行；没有多选时回退到旧的单选兼容状态。
             let row_indices = collect_delete_row_indices(
@@ -1554,7 +1138,7 @@ impl DataGrid {
             col_ix,
             column_name,
             value,
-            editable: self.config.editable,
+            editable: self.can_edit(cx),
         })
     }
 
@@ -1948,6 +1532,9 @@ impl DataGrid {
         index_infos: Vec<IndexInfo>,
         cx: &App,
     ) -> Option<TableSaveRequest> {
+        if !self.can_edit(cx) {
+            return None;
+        }
         let changes = self.get_changes(cx);
         if changes.is_empty() {
             return None;
@@ -1973,6 +1560,9 @@ impl DataGrid {
     }
 
     pub fn save_changes(&self, window: &mut Window, cx: &mut App) {
+        if !self.can_edit(cx) {
+            return;
+        }
         self.table.update(cx, |state, cx| {
             state.commit_cell_edit(window, cx);
         });
@@ -2129,6 +1719,9 @@ impl DataGrid {
     }
 
     fn handle_save_changes(&self, _: &ClickEvent, _window: &mut Window, cx: &mut App) {
+        if !self.can_edit(cx) {
+            return;
+        }
         let changes = self.get_changes(cx);
         if changes.is_empty() {
             return;
@@ -2507,7 +2100,7 @@ impl DataGrid {
     // ========== 渲染辅助方法 ==========
 
     pub fn render_toolbar(&self, _window: &mut Window, cx: &Context<Self>) -> AnyElement {
-        let editable = self.config.editable;
+        let editable = self.can_edit(cx);
         let loading = self.table.read(cx).delegate().is_loading();
         let has_changes = self.has_unsaved_changes(cx);
         let data_grid = cx.entity().clone();
@@ -2727,8 +2320,18 @@ impl DataGrid {
                     .icon(IconName::Export)
                     .tooltip(t!("TableDataGrid.export").to_string())
                     .border_color(cx.theme().border.opacity(0.5))
-                    .disabled(loading)
-                    .dropdown_menu(move |menu, window, _cx| {
+                    .disabled(loading && self.export.borrow().is_none())
+                    .dropdown_menu(move |menu, window, cx| {
+                        if data_grid.read(cx).export.borrow().is_some() {
+                            return menu.item(
+                                PopupMenuItem::new(t!("TableDataGrid.cancel_export").to_string())
+                                    .on_click(window.listener_for(&data_grid, |this, _, _, _| {
+                                        if let Some(cancel) = this.export.borrow().as_ref() {
+                                            cancel.cancel();
+                                        }
+                                    })),
+                            );
+                        }
                         menu.item(
                             PopupMenuItem::new(t!("TableDataGrid.export_result_xlsx").to_string())
                                 .on_click(window.listener_for(
@@ -2893,7 +2496,9 @@ impl DataGrid {
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .child(div().text_sm().text_color(cx.theme().foreground).child({
-                if filtered_count < total_rows {
+                if !table_data_info.count_known {
+                    t!("TableDataGrid.total_records", count = filtered_count).to_string()
+                } else if filtered_count < total_rows {
                     t!(
                         "TableDataGrid.page_info",
                         page_size = filtered_count,
@@ -3070,6 +2675,7 @@ impl Clone for DataGrid {
             column_visibility_loaded: self.column_visibility_loaded,
             is_large_text_editor_sidebar_open: self.is_large_text_editor_sidebar_open,
             self_entity: self.self_entity.clone(),
+            export: self.export.clone(),
         }
     }
 }

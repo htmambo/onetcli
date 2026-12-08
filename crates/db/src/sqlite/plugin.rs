@@ -793,7 +793,7 @@ impl DatabasePlugin for SqlitePlugin {
         _schema: Option<String>,
         table: &str,
     ) -> Result<Vec<ColumnInfo>> {
-        let sql = format!("PRAGMA table_info(\"{}\")", table);
+        let sql = format!("PRAGMA table_xinfo({})", self.quote_identifier(table));
         tracing::info!(
             operation = "list_columns",
             "Querying SQLite column metadata"
@@ -817,6 +817,9 @@ impl DatabasePlugin for SqlitePlugin {
             Ok(query_result
                 .rows
                 .iter()
+                // table_xinfo includes generated columns used by SELECT *. Only virtual
+                // table internals (hidden=1) are omitted from the visible projection.
+                .filter(|row| row.get(6).and_then(Option::as_deref) != Some("1"))
                 .map(|row| ColumnInfo {
                     name: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
                     data_type: row.get(2).and_then(|v| v.clone()).unwrap_or_default(),
@@ -827,9 +830,10 @@ impl DatabasePlugin for SqlitePlugin {
                         .unwrap_or(true),
                     is_primary_key: row
                         .get(5)
-                        .and_then(|v| v.clone())
-                        .map(|v| v == "1")
-                        .unwrap_or(false),
+                        .and_then(Option::as_deref)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .is_some_and(|ordinal| ordinal > 0),
+                    is_generated: matches!(row.get(6).and_then(Option::as_deref), Some("2" | "3")),
                     default_value: row.get(4).and_then(|v| v.clone()),
                     comment: None,
                     charset: None,

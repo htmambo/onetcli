@@ -6,6 +6,9 @@ import type {
   SyncConfig,
   SyncItem,
   SyncItemDeleteResult,
+  SyncItemMetadata,
+  SyncItemStatus,
+  SyncTypeSummary,
 } from "@/types/api";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "";
@@ -22,6 +25,14 @@ type RequestOptions = RequestInit & {
 
 type SyncItemListOptions = {
   includeDeleted?: boolean;
+};
+
+type SyncMetadataOptions = {
+  limit: number;
+  status: SyncItemStatus;
+  dataType?: string;
+  cursor?: string;
+  signal?: AbortSignal;
 };
 
 async function requestEnvelope<T>(path: string, options: RequestOptions = {}): Promise<{data:T; nextCursor?:string|null}> {
@@ -151,6 +162,31 @@ export const api = {
   getSyncItem(token: string, id: string) {
     return request<SyncItem>(`/api/v1/sync/items/${id}`, {
       token,
+    });
+  },
+
+  async getSyncSummary(token: string, signal?: AbortSignal) {
+    const summary = await request<SyncTypeSummary[]>("/api/v1/sync/summary", { token, signal });
+    if (!Array.isArray(summary)) throw new ApiError("同步概览响应格式无效", 502);
+    return summary;
+  },
+
+  async listSyncMetadata(token: string, { limit, status, dataType, cursor, signal }: SyncMetadataOptions) {
+    const params = new URLSearchParams({ limit: String(limit), status });
+    if (dataType) params.set("dataType", dataType);
+    if (cursor) params.set("cursor", cursor);
+    const page = await requestEnvelope<SyncItemMetadata[]>(`/api/v1/sync/metadata?${params}`, { token, signal });
+    if (!Array.isArray(page.data) || (page.nextCursor !== null && typeof page.nextCursor !== "string")) {
+      throw new ApiError("同步列表响应格式无效", 502);
+    }
+    return page;
+  },
+
+  restoreSyncItemVersion(token: string, id: string, version: number) {
+    return request<SyncItemMetadata>(`/api/v1/sync/items/${id}/restore`, {
+      method: "PATCH",
+      token,
+      body: JSON.stringify({ version }),
     });
   },
 

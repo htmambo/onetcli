@@ -20,6 +20,8 @@ const SAVE_DELAY_SECS: u64 = 5;
 static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// 已成功写入的最大序号。
 static WRITTEN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// 最近开始写盘的序号，用于识别两份文件只写成了一份的情况。
+static ATTEMPTED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// 两份状态文件必须成对写入；串行化所有写盘路径（含退出时的同步落盘）。
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// 后台保存开关。确认关闭应用后容器会被强制清空，此时任何后台 dump
@@ -39,6 +41,19 @@ pub fn resume_tab_state_saves() {
 /// 后台保存是否已暂停。
 pub fn tab_state_saves_suspended() -> bool {
     SAVES_SUSPENDED.load(Ordering::SeqCst)
+}
+
+#[derive(Clone)]
+pub struct SavedTabState {
+    state: Arc<TabContainerState>,
+    generation: u64,
+}
+
+impl SavedTabState {
+    pub fn matches_current(&self, state: &TabContainerState) -> bool {
+        snapshot_is_current(self.generation, &WRITTEN_SEQUENCE, &ATTEMPTED_SEQUENCE)
+            && self.state.as_ref() == state
+    }
 }
 
 /// 一次保存所需的完整写盘负载：两份 JSON 在同一后台线程内生成。
@@ -104,13 +119,25 @@ fn is_stale_write(generation: u64, written: u64) -> bool {
     generation < written
 }
 
-fn write_tab_state_payload(payload: &TabStatePayload) -> Result<()> {
+fn snapshot_is_current(generation: u64, written: &AtomicU64, attempted: &AtomicU64) -> bool {
+    generation == written.load(Ordering::SeqCst) && generation == attempted.load(Ordering::SeqCst)
+}
+
+fn write_tab_state_payload(payload: &TabStatePayload) -> Result<bool> {
     // 注意：本锁只在阻塞上下文内获取，绝不跨 await 持有。
     let _guard = WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let written = WRITTEN_SEQUENCE.load(Ordering::SeqCst);
+    write_tab_state_payload_with_sequence(payload, &WRITTEN_SEQUENCE, &ATTEMPTED_SEQUENCE)
+}
+
+fn write_tab_state_payload_with_sequence(
+    payload: &TabStatePayload,
+    written_sequence: &AtomicU64,
+    attempted_sequence: &AtomicU64,
+) -> Result<bool> {
+    let written = written_sequence.load(Ordering::SeqCst);
     if is_stale_write(payload.generation, written) {
         // 已有更新的状态落盘，旧任务直接放弃，避免状态倒退。
         tracing::debug!(
@@ -118,10 +145,11 @@ fn write_tab_state_payload(payload: &TabStatePayload) -> Result<()> {
             written,
             "skipping stale tab state write"
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let started = Instant::now();
+    attempted_sequence.store(payload.generation, Ordering::SeqCst);
     // 先写恢复快照、再写 tab_state：两份文件无法原子提交，崩溃落在中间时
     // 恢复快照至少来自与本次 dump 相同的新状态，而不是更旧的版本。
     match &payload.restore_json {
@@ -134,13 +162,13 @@ fn write_tab_state_payload(payload: &TabStatePayload) -> Result<()> {
     }
     write_file_atomic(&payload.tab_path, &payload.tab_json, payload.generation)?;
     // 写入失败时不推进序号：宁可让下一次保存重试，也不要静默丢状态。
-    WRITTEN_SEQUENCE.store(payload.generation, Ordering::SeqCst);
+    written_sequence.store(payload.generation, Ordering::SeqCst);
     tracing::debug!(
         generation = payload.generation,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "tab state written"
     );
-    Ok(())
+    Ok(true)
 }
 
 /// 同步保存标签状态。
@@ -149,13 +177,16 @@ fn write_tab_state_payload(payload: &TabStatePayload) -> Result<()> {
 /// 同一条写盘路径，因此与后台保存之间也保持“旧不盖新”。
 pub fn save_tab_state(state: &TabContainerState) -> Result<()> {
     let payload = build_tab_state_payload(state, next_generation())?;
-    write_tab_state_payload(&payload)
+    write_tab_state_payload(&payload).map(|_| ())
 }
 
-/// 在后台线程完成序列化与写盘；调用方负责 detach。
+/// 在后台线程完成序列化与写盘，只有实际落盘才返回回执。
 ///
 /// 状态以 `Arc` 传入，避免 30s 恢复循环为了保留“上次状态”而额外深拷贝一份。
-pub fn spawn_save_tab_state(state: Arc<TabContainerState>, cx: &App) -> Task<()> {
+pub fn spawn_save_tab_state(
+    state: Arc<TabContainerState>,
+    cx: &App,
+) -> Task<Option<SavedTabState>> {
     // 序号必须在调用线程（主线程）分配，否则后台任务的启动顺序会影响新旧判断。
     let generation = next_generation();
     cx.background_executor().spawn(async move {
@@ -168,18 +199,19 @@ pub fn spawn_save_tab_state(state: Arc<TabContainerState>, cx: &App) -> Task<()>
                 generation,
                 "skipping tab state save while close confirmation is active"
             );
-            return;
+            return None;
         }
 
-        let result = smol::unblock(move || {
+        smol::unblock(move || {
             let payload = build_tab_state_payload(state.as_ref(), generation)?;
-            write_tab_state_payload(&payload)
+            let written = write_tab_state_payload(&payload)?;
+            Ok::<_, anyhow::Error>(written.then_some(SavedTabState { state, generation }))
         })
-        .await;
-
-        if let Err(err) = result {
+        .await
+        .unwrap_or_else(|err| {
             tracing::warn!(error = ?err, "failed to save tab state in background");
-        }
+            None
+        })
     })
 }
 
@@ -221,32 +253,27 @@ pub fn load_tabs(
 
 /// 5s 防抖后保存布局状态。
 ///
-/// 返回的 `Task` 在真正派发保存时产出本次 dump 的状态，调用方负责把它记为
-/// “最近一次已保存状态”，否则去重会永远拿 `None` 比较而失效。被提前 drop
-/// 表示防抖窗口内的新布局变化重置计时，此时不产出值。
+/// 返回成功写入的状态供调用方去重。防抖期间取消时不会写入。
 pub fn schedule_save(
     tab_container: Entity<TabContainer>,
-    last_layout_state: Option<TabContainerState>,
+    last_layout_state: Option<SavedTabState>,
     cx: &mut App,
-) -> Task<Option<TabContainerState>> {
+) -> Task<Option<SavedTabState>> {
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor()
             .timer(Duration::from_secs(SAVE_DELAY_SECS))
             .await;
 
-        cx.update(move |cx| -> Option<TabContainerState> {
+        let write = cx.update(move |cx| {
             let current_state = tab_container.read(cx).dump(cx);
 
-            if Some(&current_state) == last_layout_state.as_ref() {
-                // tracing::debug!("Tab state unchanged, skipping save");
+            if last_layout_state.is_some_and(|saved| saved.matches_current(&current_state)) {
                 return None;
             }
 
-            // 序列化与写盘下沉到后台；外层 Task 只负责 5s 防抖窗口，
-            // 因此被 drop 时不会取消已经启动的保存。
-            spawn_save_tab_state(Arc::new(current_state.clone()), cx).detach();
-            Some(current_state)
-        })
+            Some(spawn_save_tab_state(Arc::new(current_state), cx))
+        })?;
+        write.await
     })
 }
 
@@ -365,5 +392,48 @@ mod tests {
         assert!(is_stale_write(1, 2));
         assert!(!is_stale_write(2, 2));
         assert!(!is_stale_write(3, 2));
+    }
+
+    #[test]
+    #[allow(clippy::panic_in_result_fn)] // Test assertions fail at the violated invariant.
+    fn only_persisted_snapshots_are_acknowledged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("config");
+        std::fs::write(&parent, "block writes")?;
+        let payload = TabStatePayload {
+            generation: 2,
+            tab_path: parent.join("tabs.json"),
+            restore_path: dir.path().join("connections.json"),
+            tab_json: String::from("{}"),
+            restore_json: Some(String::from("[]")),
+        };
+
+        let written = AtomicU64::new(1);
+        let attempted = AtomicU64::new(1);
+        assert!(snapshot_is_current(1, &written, &attempted));
+        assert!(write_tab_state_payload_with_sequence(&payload, &written, &attempted).is_err());
+        assert!(payload.restore_path.exists());
+        assert_eq!(written.load(Ordering::SeqCst), 1);
+        assert!(!snapshot_is_current(1, &written, &attempted));
+        assert!(!snapshot_is_current(2, &written, &attempted));
+        std::fs::remove_file(parent)?;
+        assert!(write_tab_state_payload_with_sequence(
+            &payload, &written, &attempted
+        )?);
+        assert!(snapshot_is_current(2, &written, &attempted));
+        assert_eq!(
+            std::fs::read_to_string(&payload.tab_path)?,
+            payload.tab_json
+        );
+
+        let obsolete = TabStatePayload {
+            generation: 0,
+            ..payload
+        };
+        assert!(!write_tab_state_payload_with_sequence(
+            &obsolete, &written, &attempted
+        )?);
+        assert!(snapshot_is_current(2, &written, &attempted));
+        Ok(())
     }
 }

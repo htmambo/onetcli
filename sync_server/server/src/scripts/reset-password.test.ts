@@ -51,8 +51,9 @@ test("resetPasswordForEmail 更新密码并清理已有会话", async () => {
   try {
     const user = database.createUser("user@example.com", await hashPassword("old-password-123"));
     const tokenHashes = [sha256("token-1"), sha256("token-2")];
-    database.createSession(user.id, tokenHashes[0], plusHoursIso(1));
-    database.createSession(user.id, tokenHashes[1], plusHoursIso(1));
+    for (const tokenHash of tokenHashes) {
+      assert.ok(database.createSessionForVerifiedUser(user.id, user.password_hash, tokenHash, plusHoursIso(1)));
+    }
 
     const result = await resetPasswordForEmail(database, "User@Example.com", "new-password-123");
     const updatedUser = database.findUserByEmail("user@example.com");

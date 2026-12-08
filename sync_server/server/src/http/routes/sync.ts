@@ -1,7 +1,7 @@
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { requireAuth } from "../plugins/auth.js";
-import type { SyncDataRecord } from "../../types/models.js";
+import type { SyncDataRecord, SyncMetadataRecord } from "../../types/models.js";
 import { sendError } from "../../utils/http.js";
 import { SyncLimitError, SyncPageChangedError, decodeSyncCursor, syncItemBytes, SYNC_PAGE_BYTES } from "../../db/sync_limits.js";
 import { createRateLimiter } from "../../utils/rateLimiter.js";
@@ -30,6 +30,14 @@ const updateSyncItemSchema = z.object({
   deletedAt: z.string().datetime().nullable().optional(),
 });
 
+const syncMetadataQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  status: z.enum(["active", "deleted", "all"]).default("active"),
+  dataType: z.string().min(1).max(50).optional(),
+  cursor: z.string().min(1).max(1024).optional(),
+});
+const restoreSyncItemSchema = z.object({ version: z.number().int().positive() });
+
 function toSyncItemResponse(item: SyncDataRecord) {
   return {
     id: item.id,
@@ -41,6 +49,18 @@ function toSyncItemResponse(item: SyncDataRecord) {
     checksum: item.checksum,
     version: item.version,
     createdAt: item.created_at,
+    updatedAt: item.updated_at,
+    deletedAt: item.deleted_at,
+  };
+}
+
+function toSyncMetadataResponse(item: SyncMetadataRecord) {
+  return {
+    id: item.id,
+    dataType: item.data_type,
+    name: item.name,
+    keyVersion: item.key_version,
+    version: item.version,
     updatedAt: item.updated_at,
     deletedAt: item.deleted_at,
   };
@@ -79,6 +99,26 @@ export async function registerSyncRoutes(app: FastifyInstance) {
           }
         : null,
     };
+  });
+
+  app.get("/api/v1/sync/summary", options, async (request) => {
+    return { data: app.database.listSyncSummary(request.authUser!.id) };
+  });
+
+  app.get("/api/v1/sync/metadata", options, async (request, reply) => {
+    const parsed = syncMetadataQuerySchema.safeParse(request.query);
+    if (!parsed.success) return sendError(reply, 400, "无效的元数据分页参数");
+    try {
+      if (parsed.data.cursor) decodeSyncCursor(parsed.data.cursor);
+    } catch {
+      return sendError(reply, 400, "无效的同步游标");
+    }
+    const page = app.database.listSyncMetadata({ ownerId: request.authUser!.id, ...parsed.data });
+    const hasMore = page.items.length > parsed.data.limit;
+    const items = hasMore ? page.items.slice(0, -1) : page.items;
+    const last = items.at(-1);
+    const nextCursor = hasMore && last ? Buffer.from(JSON.stringify([last.updated_at, last.id, page.revision])).toString("base64url") : null;
+    return { data: items.map(toSyncMetadataResponse), nextCursor };
   });
 
   app.put("/api/v1/sync/config", options, async (request, reply) => {
@@ -186,6 +226,16 @@ export async function registerSyncRoutes(app: FastifyInstance) {
     return {
       data: toSyncItemResponse(item),
     };
+  });
+
+  app.patch("/api/v1/sync/items/:id/restore", options, async (request, reply) => {
+    const parsed = restoreSyncItemSchema.safeParse(request.body);
+    if (!parsed.success) return sendError(reply, 400, "无效的记录版本");
+
+    const { id } = request.params as { id: string };
+    const item = app.database.restoreSyncItem(request.authUser!.id, id, parsed.data.version);
+    if (!item) return sendError(reply, 409, "版本冲突或同步项不存在");
+    return { data: toSyncMetadataResponse(item) };
   });
 
   app.delete("/api/v1/sync/items/:id", options, async (request, reply) => {

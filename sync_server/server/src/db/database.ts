@@ -2,7 +2,7 @@ import { enforceSyncQuota, decodeSyncCursor, SyncPageChangedError, SyncLimitErro
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type { AdminUserSummary, PublicUser, SessionRecord, SyncDataRecord, UserConfigRecord, UserRecord } from "../types/models.js";
+import type { AdminUserSummary, PublicUser, SessionRecord, SyncDataRecord, SyncMetadataRecord, SyncTypeSummary, UserConfigRecord, UserRecord } from "../types/models.js";
 import { createId } from "../utils/id.js";
 import { nowIso } from "../utils/time.js";
 import { runMigrations } from "./migrations.js";
@@ -39,6 +39,9 @@ export interface ListSyncItemsInput {
   limit?: number;
   cursor?: string;
 }
+
+type SyncItemStatus = "active" | "deleted" | "all";
+const SYNC_METADATA_COLUMNS = "id, data_type, name, key_version, version, updated_at, deleted_at";
 
 function toPublicUser(user: UserRecord): PublicUser {
   return {
@@ -105,35 +108,67 @@ export class DatabaseClient {
     return (this.db.prepare("SELECT * FROM users WHERE id = ?").get(id) as UserRecord | undefined) ?? null;
   }
 
-  touchLastLogin(userId: string) {
-    const now = nowIso();
-    this.db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userId);
+  resetUserPasswordAndRevokeSessions(userId: string, passwordHash: string): number | null {
+    return this.db.transaction(() => {
+      const result = this.db
+        .prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        .run(passwordHash, nowIso(), userId);
+      if (result.changes !== 1) return null;
+
+      return this.db.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(userId).changes;
+    }).immediate();
   }
 
-  updateUserPassword(userId: string, passwordHash: string) {
-    const now = nowIso();
-    this.db.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").run(passwordHash, now, userId);
+  updateUserPasswordAndRevokeOtherSessions(
+    userId: string, verifiedPasswordHash: string, passwordHash: string, currentTokenHash: string,
+  ): boolean {
+    return this.db.transaction(() => {
+      const now = nowIso();
+      const result = this.db.prepare(
+        "UPDATE users SET password_hash = ?, updated_at = ? " +
+        "WHERE id = ? AND status = 'active' AND password_hash = ? AND EXISTS (" +
+        "SELECT 1 FROM auth_sessions WHERE user_id = users.id AND token_hash = ? AND expires_at > ?)"
+      ).run(passwordHash, now, userId, verifiedPasswordHash, currentTokenHash, now);
+      if (result.changes !== 1) return false;
+
+      this.db.prepare("DELETE FROM auth_sessions WHERE user_id = ? AND token_hash <> ?").run(userId, currentTokenHash);
+      return true;
+    }).immediate();
   }
 
-  updateUserPasswordAndRevokeOtherSessions(userId: string, passwordHash: string, currentTokenHash: string) {
-    const now = nowIso();
-    this.db
-      .transaction(() => {
-        const result = this.db
-          .prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
-          .run(passwordHash, now, userId);
-        if (result.changes !== 1) {
-          throw new Error("用户不存在");
-        }
+  createSessionForVerifiedUser(
+    userId: string, verifiedPasswordHash: string, tokenHash: string, expiresAt: string, recordLogin = false,
+  ): PublicUser | null {
+    return this.db.transaction(() => {
+      const user = this.db.prepare("SELECT * FROM users WHERE id = ? AND status = 'active' AND password_hash = ?")
+        .get(userId, verifiedPasswordHash) as UserRecord | undefined;
+      if (!user) return null;
 
-        this.db
-          .prepare("DELETE FROM auth_sessions WHERE user_id = ? AND token_hash <> ?")
-          .run(userId, currentTokenHash);
-      })
-      .immediate();
+      this.insertSession(userId, tokenHash, expiresAt);
+      if (recordLogin) {
+        const now = nowIso();
+        this.db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userId);
+      }
+      return toPublicUser(user);
+    }).immediate();
   }
 
-  createSession(userId: string, tokenHash: string, expiresAt: string): SessionRecord {
+  rotateSession(currentTokenHash: string, tokenHash: string, expiresAt: string): PublicUser | null {
+    return this.db.transaction(() => {
+      const current = this.findSessionWithUserByTokenHash(currentTokenHash);
+      if (!current) return null;
+      if (current.user.status !== "active" || current.session.expires_at <= nowIso()) {
+        this.deleteSession(currentTokenHash);
+        return null;
+      }
+
+      this.deleteSession(currentTokenHash);
+      this.insertSession(current.user.id, tokenHash, expiresAt);
+      return toPublicUser(current.user);
+    }).immediate();
+  }
+
+  private insertSession(userId: string, tokenHash: string, expiresAt: string) {
     const now = nowIso();
     const session: SessionRecord = {
       id: createId(),
@@ -152,8 +187,6 @@ export class DatabaseClient {
       `,
       )
       .run(session);
-
-    return session;
   }
 
   findSessionWithUserByTokenHash(tokenHash: string): { session: SessionRecord; user: UserRecord } | null {
@@ -219,18 +252,6 @@ export class DatabaseClient {
     this.db.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").run(tokenHash);
   }
 
-  deleteSessionsByUserId(userId: string): number {
-    const result = this.db.prepare("DELETE FROM auth_sessions WHERE user_id = ?").run(userId);
-    return result.changes;
-  }
-
-  countSessionsByUserId(userId: string): number {
-    const row = this.db
-      .prepare("SELECT COUNT(*) AS count FROM auth_sessions WHERE user_id = ?")
-      .get(userId) as { count: number };
-    return row.count;
-  }
-
   deleteExpiredSessions() {
     this.db.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").run(nowIso());
   }
@@ -263,12 +284,19 @@ export class DatabaseClient {
 
   listSyncPage(input: ListSyncItemsInput) {
     return this.db.transaction(() => {
-      const revision = (this.db.prepare("SELECT revision FROM sync_revisions WHERE owner_id = ?").get(input.ownerId) as {revision: number} | undefined)?.revision ?? 0;
-      if (input.cursor && decodeSyncCursor(input.cursor)[2] !== revision) {
-        throw new SyncPageChangedError("分页期间数据已变化，请重试同步");
-      }
-      return {items: this.listSyncItems(input), revision};
+      const revision = this.syncPageRevision(input.ownerId, input.cursor);
+      return { items: this.listSyncItems(input), revision };
     })();
+  }
+
+  private syncPageRevision(ownerId: string, cursor?: string): number {
+    const row = this.db.prepare("SELECT revision FROM sync_revisions WHERE owner_id = ?")
+      .get(ownerId) as { revision: number } | undefined;
+    const revision = row?.revision ?? 0;
+    if (cursor && decodeSyncCursor(cursor)[2] !== revision) {
+      throw new SyncPageChangedError("分页期间数据已变化，请重试同步");
+    }
+    return revision;
   }
 
   private listSyncItems(input: ListSyncItemsInput): SyncDataRecord[] {
@@ -291,8 +319,8 @@ export class DatabaseClient {
 
     if (input.cursor) {
       const [time, id] = decodeSyncCursor(input.cursor);
-      conditions.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
-      values.push(time, time, id);
+      conditions.push("(updated_at, id) < (?, ?)");
+      values.push(time, id);
     }
     const sql = `
       SELECT *
@@ -314,6 +342,47 @@ export class DatabaseClient {
       if (bytes > SYNC_PAGE_BYTES && items.length > 1) break;
     }
     return items;
+  }
+
+  listSyncSummary(ownerId: string): SyncTypeSummary[] {
+    return this.db.prepare(
+      "SELECT data_type AS dataType, " +
+      "SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END) AS active, " +
+      "SUM(CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END) AS deleted " +
+      "FROM sync_data WHERE owner_id = ? GROUP BY data_type ORDER BY data_type ASC"
+    ).all(ownerId) as SyncTypeSummary[];
+  }
+
+  listSyncMetadata(input: {
+    ownerId: string;
+    dataType?: string;
+    status: SyncItemStatus;
+    limit: number;
+    cursor?: string;
+  }): { items: SyncMetadataRecord[]; revision: number } {
+    return this.db.transaction(() => {
+      const revision = this.syncPageRevision(input.ownerId, input.cursor);
+      const conditions = ["owner_id = ?"];
+      const values: Array<string | number> = [input.ownerId];
+      if (input.dataType === "credential" || input.dataType === "certificate") {
+        conditions.push("data_type IN ('credential', 'certificate')");
+      } else if (input.dataType) {
+        conditions.push("data_type = ?");
+        values.push(input.dataType);
+      }
+      if (input.status === "active") conditions.push("deleted_at IS NULL");
+      if (input.status === "deleted") conditions.push("deleted_at IS NOT NULL");
+      if (input.cursor) {
+        const [time, id] = decodeSyncCursor(input.cursor);
+        conditions.push("(updated_at, id) < (?, ?)");
+        values.push(time, id);
+      }
+      const rows = this.db.prepare(
+        "SELECT " + SYNC_METADATA_COLUMNS + " FROM sync_data WHERE " + conditions.join(" AND ") +
+        " ORDER BY updated_at DESC, id DESC LIMIT ?"
+      ).all(...values, input.limit + 1) as SyncMetadataRecord[];
+      return { items: rows, revision };
+    })();
   }
 
   createSyncItem(input: CreateSyncItemInput): SyncDataRecord {
@@ -415,6 +484,15 @@ export class DatabaseClient {
     }
 
     return this.getSyncItem(ownerId, id);
+  }
+
+  restoreSyncItem(ownerId: string, id: string, version: number): SyncMetadataRecord | null {
+    const item = this.db.prepare(
+      "UPDATE sync_data SET deleted_at = NULL, version = version + 1, updated_at = ? " +
+      "WHERE owner_id = ? AND id = ? AND version = ? AND deleted_at IS NOT NULL " +
+      "RETURNING " + SYNC_METADATA_COLUMNS
+    ).get(nowIso(), ownerId, id, version) as SyncMetadataRecord | undefined;
+    return item ?? null;
   }
 
   clearSyncData(ownerId: string) {

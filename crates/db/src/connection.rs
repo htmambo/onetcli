@@ -243,6 +243,16 @@ pub trait DbConnection: Sync + Send {
     ) -> Result<Vec<SqlResult>, DbError>;
     async fn query(&self, query: &str) -> Result<SqlResult, DbError>;
 
+    async fn stream_table_export(
+        &self,
+        _sql: &str,
+        _sender: mpsc::Sender<crate::TableExportChunk>,
+    ) -> Result<(), DbError> {
+        Err(DbError::NotSupported(
+            "Streaming table export is unavailable".into(),
+        ))
+    }
+
     fn ping_query(&self) -> &'static str {
         "SELECT 1"
     }

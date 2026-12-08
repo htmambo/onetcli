@@ -39,8 +39,8 @@ export async function resetPasswordForEmail(
     throw new Error("用户不存在");
   }
 
-  database.updateUserPassword(user.id, await hashPassword(validatedPassword));
-  const revokedSessions = database.deleteSessionsByUserId(user.id);
+  const revokedSessions = database.resetUserPasswordAndRevokeSessions(user.id, await hashPassword(validatedPassword));
+  if (revokedSessions === null) throw new Error("用户不存在");
 
   return {
     email: normalizedEmail,

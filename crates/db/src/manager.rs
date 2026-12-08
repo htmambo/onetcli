@@ -145,6 +145,9 @@ macro_rules! with_plugin_session_db {
     }};
 }
 
+#[path = "manager_table_export.rs"]
+mod table_export;
+
 async fn cached_foreign_keys(
     cx: &mut AsyncApp,
     cache: GlobalNodeCache,
@@ -2507,6 +2510,30 @@ impl GlobalDbState {
         let database = request.database.clone();
         with_plugin_session_db!(self, cx, connection_id, database, |plugin, conn| {
             plugin.query_table_data(&*conn, request).await
+        })
+    }
+
+    pub async fn query_table_page(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        request: crate::types::TableDataRequest,
+    ) -> anyhow::Result<crate::types::TableDataResponse> {
+        let database = request.database.clone();
+        with_plugin_session_db!(self, cx, connection_id, database, |plugin, conn| {
+            plugin.query_table_page(&*conn, &request).await
+        })
+    }
+
+    pub async fn count_table_rows(
+        &self,
+        cx: &mut AsyncApp,
+        connection_id: String,
+        request: crate::types::TableDataRequest,
+    ) -> anyhow::Result<usize> {
+        let database = request.database.clone();
+        with_plugin_session_db!(self, cx, connection_id, database, |plugin, conn| {
+            plugin.count_table_rows(&*conn, &request).await
         })
     }
 

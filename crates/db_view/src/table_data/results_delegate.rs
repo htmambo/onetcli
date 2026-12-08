@@ -1,6 +1,4 @@
-#[path = "shared_rows.rs"]
-mod shared_rows;
-use shared_rows::SharedRows;
+use super::shared_rows::SharedRows;
 use std::collections::{HashMap, HashSet};
 
 use super::copy_format::{CopyFormat, CopyFormatter, TableMetadata};
@@ -782,6 +780,13 @@ impl EditorTableDelegate {
         col_ix: usize,
         new_opt_value: Option<String>,
     ) -> bool {
+        if self
+            .column_meta
+            .get(col_ix)
+            .is_some_and(|meta| meta.is_generated)
+        {
+            return false;
+        }
         let old_value = match self
             .rows
             .get(row_ix)
@@ -2000,7 +2005,12 @@ impl EditTableDelegate for EditorTableDelegate {
 
         let (actual_row, actual_col) = self.resolve_display_cell(row_ix, col_ix)?;
 
-        if self.is_deleted_row(actual_row) {
+        if self.is_deleted_row(actual_row)
+            || self
+                .column_meta
+                .get(actual_col)
+                .is_some_and(|meta| meta.is_generated)
+        {
             return None;
         }
 
@@ -2811,6 +2821,14 @@ impl EditorTableDelegate {
             .iter()
             .filter_map(|&row_ix| self.rows.get(row_ix).cloned())
             .collect()
+    }
+
+    pub(crate) fn export_snapshot(&self) -> SharedRows {
+        let indices: Vec<_> = (0..self.filtered_row_count())
+            .filter_map(|row| self.resolve_display_row(row))
+            .filter(|&row| !self.is_deleted_row(row))
+            .collect();
+        self.rows.select(&indices)
     }
 
     /// 获取原始行数据（用于生成 WHERE 子句）

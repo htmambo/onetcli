@@ -34,6 +34,15 @@ export interface SyncItem {
   deletedAt: string | null;
 }
 
+export type SyncItemMetadata = Pick<SyncItem, "id" | "dataType" | "name" | "keyVersion" | "version" | "updatedAt" | "deletedAt">;
+export type SyncItemStatus = "active" | "deleted" | "all";
+
+export interface SyncTypeSummary {
+  dataType: string;
+  active: number;
+  deleted: number;
+}
+
 export interface SyncItemDeleteResult {
   success: boolean;
   item: {

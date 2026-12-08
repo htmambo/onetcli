@@ -114,6 +114,7 @@ export function createApp() {
 
   app.register(cors, {
     origin: Array.from(new Set([env.webOrigin, env.webDevOrigin])),
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
     credentials: false,
   });
 

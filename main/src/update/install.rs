@@ -4,7 +4,7 @@ use std::process::Command;
 
 use rust_i18n::t;
 
-use super::extract::extract_archive;
+use super::extract::{extract_archive, private_temp_dir};
 use super::util::UpdateInstallAction;
 
 pub(crate) fn start_install_update(download_path: PathBuf) -> Result<UpdateInstallAction, String> {
@@ -68,14 +68,7 @@ pub(super) fn cleanup_stale_update_backups() {
 }
 
 fn create_staging_dir() -> Result<tempfile::TempDir, String> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("omnihub-update-stage-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    builder.tempdir().map_err(|err| {
+    private_temp_dir("omnihub-update-stage-", None).map_err(|err| {
         t!(
             "UpdateInstall.create_staging_dir_failed",
             err = err.to_string()

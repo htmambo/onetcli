@@ -15,6 +15,7 @@ fn column(name: &str, data_type: &str, nullable: bool, primary: bool) -> ColumnI
         data_type: data_type.to_string(),
         is_nullable: nullable,
         is_primary_key: primary,
+        is_generated: false,
         default_value: None,
         comment: None,
         charset: None,

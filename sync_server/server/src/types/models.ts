@@ -41,6 +41,16 @@ export interface SyncDataRecord {
   deleted_at: string | null;
 }
 
+export type SyncMetadataRecord = Pick<SyncDataRecord,
+  "id" | "data_type" | "name" | "key_version" | "version" | "updated_at" | "deleted_at"
+>;
+
+export interface SyncTypeSummary {
+  dataType: string;
+  active: number;
+  deleted: number;
+}
+
 export interface PublicUser {
   id: string;
   email: string;

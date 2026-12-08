@@ -121,12 +121,30 @@ jobs:
         run: npm ci
       - name: Type check and web build
         run: npm run check
-      - name: Test
+      - name: Test Server
         run: npm test --workspace server
+      - name: Test Web
+        run: npm test --workspace web
       - name: Build
         run: npm run build
       - name: Production dependency audit
         run: npm audit --omit=dev
+
+  release-signing-ci:
+    name: Release Signing CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test release signing with temporary keys
+        run: node --test scripts/test_sign_release.mjs
 
   experiences-ci:
     # S9：把 AGENTS.md 中"已验证经验"沉淀的若干检查 CI 化。

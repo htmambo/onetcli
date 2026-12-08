@@ -421,7 +421,9 @@ async function restoreItem() {
   restoring.value = true;
 
   try {
-    item.value = await api.restoreSyncItem(auth.token!, currentItem);
+    const restored = await api.restoreSyncItemVersion(auth.token!, currentItem.id, currentItem.version);
+    if (item.value?.id !== currentItem.id) return;
+    item.value = { ...currentItem, ...restored };
     actionMessage.value = isSyncItemType(currentItem.dataType, "workspace")
       ? "工作区同步项已恢复。注意：此前解绑的子连接不会自动重新关联。"
       : "同步项已恢复。";
