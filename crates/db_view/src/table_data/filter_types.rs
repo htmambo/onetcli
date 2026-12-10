@@ -185,68 +185,58 @@ impl Default for FilterValue {
 }
 
 impl FilterValue {
-    /// 转换为 SQL 字面量
-    /// 对于 IN 和 BETWEEN，调用方需要负责加括号等格式
+    /// 缺少字段元数据时，按完整字面量推断类型。
+    #[cfg(test)]
     pub fn to_sql(&self, _operator: FilterOperator) -> String {
-        match self {
-            FilterValue::Single(v) => {
-                if v.is_empty() {
-                    return "'".to_string();
-                }
-                // B2：仅 SQL 字面量（数字 / NULL / TRUE / FALSE）允许透传；
-                // 含 `(` 的值视为普通字符串字面量，强制走单引号转义路径，
-                // 避免过滤器输入被当 SQL 函数/子查询注入到 WHERE。
-                let v = v.trim();
-                if v.eq_ignore_ascii_case("NULL")
-                    || v.starts_with(|c: char| c.is_ascii_digit())
-                    || v == "TRUE"
-                    || v == "FALSE"
-                {
-                    v.to_string()
-                } else {
-                    format!("'{}'", escape_sql_string(v))
-                }
+        self.to_sql_for_type(None)
+    }
+
+    fn to_sql_for_type(&self, data_type: Option<&str>) -> String {
+        let quote_values = data_type.is_some_and(|dt| {
+            // 只看类型名，不能把 ENUM 可选值中的 INT 等字样误判为数值类型。
+            let base = dt
+                .trim()
+                .split(|c: char| c == '(' || c.is_whitespace())
+                .next()
+                .unwrap_or_default();
+            !matches!(
+                db::FieldType::from_db_type(base),
+                db::FieldType::Integer | db::FieldType::Decimal | db::FieldType::Boolean
+            )
+        });
+        let literal = |value: &str| {
+            let value = value.trim();
+            if value.eq_ignore_ascii_case("NULL") {
+                "NULL".to_string()
+            } else if !quote_values
+                && (is_numeric_literal(value)
+                    || value.eq_ignore_ascii_case("TRUE")
+                    || value.eq_ignore_ascii_case("FALSE"))
+            {
+                value.to_string()
+            } else {
+                format!("'{}'", escape_sql_string(value))
             }
+        };
+        match self {
+            FilterValue::Single(v) => literal(v),
             FilterValue::List(items) => {
                 if items.is_empty() {
                     return "()".to_string();
                 }
-                let items: Vec<String> = items
-                    .split(',')
-                    .map(|s| {
-                        let s = s.trim();
-                        if s.eq_ignore_ascii_case("NULL") {
-                            s.to_uppercase()
-                        } else if s.is_empty() {
-                            "''".to_string()
-                        } else if s.parse::<f64>().is_ok() {
-                            s.to_string()
-                        } else {
-                            format!("'{}'", escape_sql_string(s))
-                        }
-                    })
-                    .collect();
+                let items: Vec<String> = items.split(',').map(literal).collect();
                 format!("({})", items.join(", "))
             }
             FilterValue::Range { start, end } => {
-                let start_sql = if start.trim().eq_ignore_ascii_case("NULL") {
-                    "NULL".to_string()
-                } else if start.trim().parse::<f64>().is_ok() {
-                    start.trim().to_string()
-                } else {
-                    format!("'{}'", escape_sql_string(start.trim()))
-                };
-                let end_sql = if end.trim().eq_ignore_ascii_case("NULL") {
-                    "NULL".to_string()
-                } else if end.trim().parse::<f64>().is_ok() {
-                    end.trim().to_string()
-                } else {
-                    format!("'{}'", escape_sql_string(end.trim()))
-                };
-                format!("{} AND {}", start_sql, end_sql)
+                format!("{} AND {}", literal(start), literal(end))
             }
         }
     }
+}
+
+/// 仅完整、有限的数值允许直接进入 SQL，不能按首字符推断。
+fn is_numeric_literal(value: &str) -> bool {
+    value.parse::<f64>().is_ok_and(|number| number.is_finite())
 }
 
 /// 转义 SQL 字符串中的单引号
@@ -298,6 +288,8 @@ impl SortCondition {
 #[derive(Debug, Clone)]
 pub struct ConditionItem {
     pub column: String,
+    /// 原始字段类型；缺少 schema 时才退回字面量推断。
+    pub data_type: Option<String>,
     pub operator: FilterOperator,
     pub value: FilterValue,
     pub enabled: bool,
@@ -325,7 +317,9 @@ fn condition_sql_fragment(condition: &ConditionItem, quote: IdentifierQuote) -> 
         FilterOperator::IsNull => Some(format!("{} IS NULL", col)),
         FilterOperator::IsNotNull => Some(format!("{} IS NOT NULL", col)),
         _ => {
-            let value_sql = condition.value.to_sql(op);
+            let value_sql = condition
+                .value
+                .to_sql_for_type(condition.data_type.as_deref());
             Some(format!("{} {} {}", col, op.to_sql(), value_sql))
         }
     }
@@ -651,9 +645,107 @@ mod tests {
     use one_ui::edit_table::ColumnSort;
 
     #[test]
+    fn single_values_require_a_complete_numeric_literal() {
+        for value in [
+            "2026-12-10 09:30:00",
+            "2026-12-10",
+            "123ABC",
+            "1 OR 1=1",
+            "0); DROP TABLE users; --",
+            "NaN",
+            "inf",
+            "",
+        ] {
+            assert_eq!(
+                FilterValue::Single(value.into()).to_sql(FilterOperator::Equal),
+                format!("'{value}'"),
+                "value: {value:?}"
+            );
+        }
+        for value in ["42", "-42", "+3.5", "0.125", "1e3", "NULL", "TRUE", "FALSE"] {
+            assert_eq!(
+                FilterValue::Single(value.into()).to_sql(FilterOperator::Equal),
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn typed_literals_quote_character_temporal_and_enum_values() {
+        for data_type in [
+            "CHAR(10)",
+            "VARCHAR(20)",
+            "TEXT",
+            "DATE",
+            "DATETIME(6)",
+            "TIMESTAMP WITH TIME ZONE",
+            "TIME",
+            "YEAR",
+            "ENUM('001','002')",
+            "ENUM('PRINT','001')",
+        ] {
+            for value in ["001", "123ABC", "2026-12-10 09:30:00", "TRUE", "O'Brien"] {
+                assert_eq!(
+                    FilterValue::Single(value.into()).to_sql_for_type(Some(data_type)),
+                    format!("'{}'", value.replace('\'', "''")),
+                    "type: {data_type}, value: {value}"
+                );
+            }
+            assert_eq!(
+                FilterValue::List("001, 002, O'Brien".into()).to_sql_for_type(Some(data_type)),
+                "('001', '002', 'O''Brien')"
+            );
+            assert_eq!(
+                FilterValue::Range {
+                    start: "001".into(),
+                    end: "099".into()
+                }
+                .to_sql_for_type(Some(data_type)),
+                "'001' AND '099'"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_numeric_boolean_and_null_literals_preserve_sql_semantics() {
+        for data_type in [
+            "INT",
+            "BIGINT UNSIGNED",
+            "DECIMAL(10,2)",
+            "DOUBLE PRECISION",
+        ] {
+            assert_eq!(
+                FilterValue::Single("-42.5".into()).to_sql_for_type(Some(data_type)),
+                "-42.5"
+            );
+            assert_eq!(
+                FilterValue::List("1, -2, 3.5".into()).to_sql_for_type(Some(data_type)),
+                "(1, -2, 3.5)"
+            );
+            assert_eq!(
+                FilterValue::Range {
+                    start: "-2".into(),
+                    end: "3.5".into()
+                }
+                .to_sql_for_type(Some(data_type)),
+                "-2 AND 3.5"
+            );
+        }
+        assert_eq!(
+            FilterValue::Single("TRUE".into()).to_sql_for_type(Some("BOOLEAN")),
+            "TRUE"
+        );
+        assert_eq!(
+            FilterValue::List("NULL, 1".into()).to_sql_for_type(Some("INT")),
+            "(NULL, 1)"
+        );
+    }
+
+    #[test]
     fn test_single_condition_sql() {
         let cond = ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("Alice".to_string()),
             enabled: true,
@@ -669,6 +761,7 @@ mod tests {
     fn quotes_column_with_backtick_for_mysql() {
         let cond = ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("Alice".to_string()),
             enabled: true,
@@ -716,6 +809,7 @@ mod tests {
     fn test_is_null_condition() {
         let cond = ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::IsNull,
             value: FilterValue::default(),
             enabled: true,
@@ -731,6 +825,7 @@ mod tests {
     fn test_disabled_condition() {
         let cond = ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("Bob".to_string()),
             enabled: false,
@@ -745,6 +840,7 @@ mod tests {
         group.enabled = true;
         group.add_condition(ConditionItem {
             column: "age".to_string(),
+            data_type: None,
             operator: FilterOperator::GreaterThan,
             value: FilterValue::Single("18".to_string()),
             enabled: true,
@@ -752,6 +848,7 @@ mod tests {
         });
         group.add_condition(ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Like,
             value: FilterValue::Single("A%".to_string()),
             enabled: true,
@@ -769,6 +866,7 @@ mod tests {
         group.enabled = true;
         group.add_condition(ConditionItem {
             column: "status".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("active".to_string()),
             enabled: true,
@@ -776,6 +874,7 @@ mod tests {
         });
         group.add_condition(ConditionItem {
             column: "status".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("pending".to_string()),
             enabled: true,
@@ -794,6 +893,7 @@ mod tests {
         group.enabled = true;
         group.add_condition(ConditionItem {
             column: "age".to_string(),
+            data_type: None,
             operator: FilterOperator::GreaterThan,
             value: FilterValue::Single("18".to_string()),
             enabled: true,
@@ -801,6 +901,7 @@ mod tests {
         });
         group.add_condition(ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Like,
             value: FilterValue::Single("A%".to_string()),
             enabled: true,
@@ -808,6 +909,7 @@ mod tests {
         });
         group.add_condition(ConditionItem {
             column: "status".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("active".to_string()),
             enabled: true,
@@ -825,6 +927,7 @@ mod tests {
         inner.enabled = true;
         inner.add_condition(ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("Alice".to_string()),
             enabled: true,
@@ -832,6 +935,7 @@ mod tests {
         });
         inner.add_condition(ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("Bob".to_string()),
             enabled: true,
@@ -842,6 +946,7 @@ mod tests {
         outer.enabled = true;
         outer.add_condition(ConditionItem {
             column: "age".to_string(),
+            data_type: None,
             operator: FilterOperator::GreaterThan,
             value: FilterValue::Single("18".to_string()),
             enabled: true,
@@ -858,6 +963,7 @@ mod tests {
     fn test_in_operator() {
         let cond = ConditionItem {
             column: "status".to_string(),
+            data_type: None,
             operator: FilterOperator::In,
             value: FilterValue::List("active, pending".to_string()),
             enabled: true,
@@ -873,6 +979,7 @@ mod tests {
     fn test_between_operator() {
         let cond = ConditionItem {
             column: "age".to_string(),
+            data_type: None,
             operator: FilterOperator::Between,
             value: FilterValue::Range {
                 start: "18".to_string(),
@@ -898,6 +1005,7 @@ mod tests {
         let mut state = FilterState::new();
         state.root.add_condition(ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Like,
             value: FilterValue::Single("A%".to_string()),
             enabled: true,
@@ -953,6 +1061,7 @@ mod tests {
     fn test_sql_string_escape() {
         let cond = ConditionItem {
             column: "name".to_string(),
+            data_type: None,
             operator: FilterOperator::Equal,
             value: FilterValue::Single("O'Brien".to_string()),
             enabled: true,

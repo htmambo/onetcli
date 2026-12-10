@@ -711,3 +711,10 @@
 - **正确做法**：先对照直接调用及缓存里的 success/stderr；确认是旧错误后将该单个文件移到 target/tmp 备份，再按原配置重试。诊断时可用 `CARGO_CACHE_RUSTC_INFO=0` 跳过缓存。不要因此清空全部 target 或删除 sccache 缓存。
 - **验证方式**：不设置 `RUSTC_WRAPPER` 覆盖值运行 `cargo build -p main`；新探测记录为 success=true，构建退出0。
 - **适用范围**：本机 Cargo/sccache 编译器探测失败，尤其从受限环境切回正常终端之后。
+
+- **标题**：数据库筛选值的 SQL 引号必须依据字段类型，不能依据首字符。
+- **触发信号**：CHAR 的 `00123`、数字开头的文本或 DATETIME 值被直接拼入 SQL，导致筛选失败或丢失字符串语义。
+- **根因 / 约束**：筛选行转换为条件树时丢弃字段类型，单值路径曾仅检查首字符是否为数字；IN 和 BETWEEN 又使用不同规则。
+- **正确做法**：根条件与嵌套分组均从 schema 传递字段类型；单值、列表、范围共用字面量格式化。仅数值和布尔类型允许完整数值/布尔字面量透传，字符串与日期时间加单引号并转义；类型名判断不能包含 ENUM 可选值。
+- **验证方式**：`cargo test -p db_view --lib filter`；覆盖 CHAR 前导零、DATETIME、IN/BETWEEN、单引号、数字开头的表达式及缺失 schema 的回退。
+- **适用范围**：`crates/db_view/src/table_data/filter_types.rs` 与 `filter_editor.rs`。

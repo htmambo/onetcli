@@ -754,7 +754,7 @@ impl ConditionRow {
         }
     }
 
-    fn to_condition_item(&self) -> ConditionItem {
+    fn to_condition_item(&self, schema: Option<&TableSchema>) -> ConditionItem {
         let value = if self.operator.needs_two_values() {
             FilterValue::Range {
                 start: self.value_start.clone(),
@@ -771,6 +771,9 @@ impl ConditionRow {
 
         ConditionItem {
             column: self.column.clone(),
+            data_type: schema
+                .and_then(|schema| schema.columns.iter().find(|col| col.name == self.column))
+                .map(|col| col.data_type.clone()),
             operator: self.operator,
             value,
             enabled,
@@ -1376,7 +1379,7 @@ impl VisualFilterBuilder {
         for item in &self.root_items {
             match item {
                 FilterItem::Condition(row) => {
-                    let condition = row.to_condition_item();
+                    let condition = row.to_condition_item(self.schema.as_ref());
                     self.filter_state.root.add_condition(condition);
                 }
                 FilterItem::Group(group_row) => {
@@ -1394,7 +1397,7 @@ impl VisualFilterBuilder {
         for item in &row.children {
             match item {
                 FilterItem::Condition(cr) => {
-                    group.add_condition(cr.to_condition_item());
+                    group.add_condition(cr.to_condition_item(self.schema.as_ref()));
                 }
                 FilterItem::Group(gr) => {
                     let nested = self.build_filter_group_from_row(gr);
@@ -2706,6 +2709,80 @@ mod tests {
             .into_iter()
             .map(|item| item.label)
             .collect()
+    }
+
+    #[test]
+    fn character_filter_quotes_numeric_values_for_all_value_shapes() {
+        let mut schema = sample_schema();
+        schema.columns[0].data_type = "CHAR(10)".into();
+        let mut row = ConditionRow::new("name".into(), FilterOperator::Equal, LogicOperator::And);
+        for (operator, value, start, end, expected) in [
+            (FilterOperator::Equal, "00123", "", "", "\"name\" = '00123'"),
+            (FilterOperator::Like, "123%", "", "", "\"name\" LIKE '123%'"),
+            (
+                FilterOperator::In,
+                "001, 002",
+                "",
+                "",
+                "\"name\" IN ('001', '002')",
+            ),
+            (
+                FilterOperator::Between,
+                "",
+                "001",
+                "099",
+                "\"name\" BETWEEN '001' AND '099'",
+            ),
+        ] {
+            row.operator = operator;
+            row.value_text = value.into();
+            row.value_start = start.into();
+            row.value_end = end.into();
+            assert_eq!(
+                row.to_condition_item(Some(&schema))
+                    .to_sql(IdentifierQuote::Double)
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn datetime_filter_quotes_values_and_numeric_filter_preserves_numbers() {
+        let mut schema = sample_schema();
+        schema.columns[2].data_type = "DATETIME(6)".into();
+        for (column, value, expected) in [
+            (
+                "created_at",
+                "2026-12-10 09:30:00",
+                "\"created_at\" = '2026-12-10 09:30:00'",
+            ),
+            ("age", "-42", "\"age\" = -42"),
+        ] {
+            let mut row =
+                ConditionRow::new(column.into(), FilterOperator::Equal, LogicOperator::And);
+            row.value_text = value.into();
+            assert_eq!(
+                row.to_condition_item(Some(&schema))
+                    .to_sql(IdentifierQuote::Double)
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn filter_without_schema_still_quotes_dates_and_digit_prefixed_text() {
+        for value in ["2026-12-10", "123ABC", "1 OR 1=1"] {
+            let mut row =
+                ConditionRow::new("unknown".into(), FilterOperator::Equal, LogicOperator::And);
+            row.value_text = value.into();
+            assert_eq!(
+                row.to_condition_item(None)
+                    .to_sql(IdentifierQuote::Backtick),
+                Some(format!("`unknown` = '{value}'"))
+            );
+        }
     }
 
     #[test]
