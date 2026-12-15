@@ -23,10 +23,6 @@
     <img src="https://img.shields.io/badge/MySQL-4479A1?logo=mysql&logoColor=white" alt="MySQL" />
     <img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL" />
     <img src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite" />
-    <img src="https://img.shields.io/badge/DuckDB-FFF000?logo=duckdb&logoColor=black" alt="DuckDB" />
-    <img src="https://img.shields.io/badge/ClickHouse-FFCC01?logo=clickhouse&logoColor=black" alt="ClickHouse" />
-    <img src="https://img.shields.io/badge/SQL%20Server-CC2927?logo=microsoftsqlserver&logoColor=white" alt="SQL Server" />
-    <img src="https://img.shields.io/badge/Oracle-F80000?logo=oracle&logoColor=white" alt="Oracle" />
     <img src="https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white" alt="Redis" />
     <img src="https://img.shields.io/badge/MongoDB-47A248?logo=mongodb&logoColor=white" alt="MongoDB" />
     <img src="https://img.shields.io/badge/SSH-111827?logo=gnubash&logoColor=white" alt="SSH" />
@@ -76,11 +72,7 @@
 
 ### 数据库工作区
 
-在同一界面连接 MySQL、PostgreSQL、SQLite、DuckDB、SQL Server、Oracle 和 ClickHouse。可浏览数据库、Schema、表、字段、索引、外键、过程、函数、触发器和序列等对象，具体能力取决于数据库类型。
-
-### 外部数据库驱动
-
-通过外部 IPC 驱动扩展数据库支持，突破内置引擎范围。放入驱动包（manifest + 可执行文件），OmniHub 按版本化协议加载并做 manifest schema 校验。第三方驱动可通过 marketplace 发现。
+在同一界面连接 MySQL、PostgreSQL 和 SQLite。可浏览数据库、Schema、表、字段、索引、外键、过程、函数、触发器和序列等对象，具体能力取决于数据库类型。
 
 ### SQL 编辑器与 Schema 工具
 
@@ -162,10 +154,6 @@
 sudo xattr -rd com.apple.quarantine /Applications/OmniHub.app
 ```
 
-### Oracle 支持
-
-Oracle 连接需要安装 [Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client/downloads.html)（Basic 包）。请下载与你平台匹配的版本，并确保库文件在系统库搜索路径中。
-
 ## 快速开始
 
 1. 打开 OmniHub，创建第一个数据库连接。
@@ -201,6 +189,13 @@ Oracle 连接需要安装 [Oracle Instant Client](https://www.oracle.com/databas
 cargo run -p main
 ```
 
+在 macOS 上，如果 Xcode Beta 编译 AppKit 头文件时报错，或缺少 Metal Toolchain，可使用已安装的 Command Line Tools，并让 GPUI 在运行时编译着色器：
+
+```bash
+DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo run -p main --features gpui/runtime_shaders
+DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo test --workspace --features gpui/runtime_shaders
+```
+
 ### 开发检查
 
 ```bash
@@ -225,7 +220,7 @@ cargo fmt --check
 |------|------|
 | UI 框架 | [GPUI](https://gpui.rs) |
 | 编程语言 | Rust |
-| 数据库驱动 | tokio-postgres, mysql_async, rusqlite, tiberius, oracle, clickhouse |
+| 数据库驱动 | tokio-postgres, mysql_async, rusqlite |
 | Redis / MongoDB | redis, mongodb |
 | SSH / SFTP | russh, russh-sftp |
 | 终端仿真 | alacritty_terminal |
@@ -239,13 +234,7 @@ cargo fmt --check
 <details>
 <summary><strong>支持哪些数据库？</strong></summary>
 
-OmniHub 内置支持 MySQL、PostgreSQL、SQLite、DuckDB、SQL Server、Oracle 和 ClickHouse，同时包含专用 Redis 与 MongoDB 视图。
-</details>
-
-<details>
-<summary><strong>Oracle 是否需要额外配置？</strong></summary>
-
-需要。Oracle 连接依赖 Oracle Instant Client，并且库文件需要位于系统库搜索路径中。
+OmniHub 内置支持 MySQL、PostgreSQL 和 SQLite，同时包含专用 Redis 与 MongoDB 视图。
 </details>
 
 <details>

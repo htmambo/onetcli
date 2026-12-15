@@ -2,7 +2,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OMNIHUB_RELEASE_PUBLIC_KEYS");
     // S-3：release 构建未注入签名公钥时给出明确警告。
     // 不 panic——本地开发者可能只需无签名构建；发布 CI 必须注入该变量。
-    if option_env!("OMNIHUB_RELEASE_PUBLIC_KEYS").unwrap_or("").trim().is_empty()
+    if option_env!("OMNIHUB_RELEASE_PUBLIC_KEYS")
+        .unwrap_or("")
+        .trim()
+        .is_empty()
         && std::env::var("CARGO_PROFILE").as_deref() == Ok("release")
     {
         println!(

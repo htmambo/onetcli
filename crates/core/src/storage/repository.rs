@@ -501,6 +501,47 @@ impl CertificateRepository {
         Self { conn }
     }
 
+    pub(crate) fn insert_from_cloud(&self, item: &mut Certificate) -> Result<i64> {
+        self.insert_with_timestamp(item, item.updated_at)
+    }
+
+    fn insert_with_timestamp(
+        &self,
+        item: &mut Certificate,
+        updated_at: Option<i64>,
+    ) -> Result<i64> {
+        let ts = now();
+
+        let updated_at = updated_at.unwrap_or(ts);
+        let params_str = encrypt_certificate_params(&item.params);
+
+        let id = self.conn.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO certificates (name, kind, params, remark, sync_enabled, cloud_id, last_synced_at, owner_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    item.name,
+                    item.kind.to_string(),
+                    params_str,
+                    item.remark,
+                    if item.sync_enabled { 1i64 } else { 0i64 },
+                    item.cloud_id,
+                    item.last_synced_at,
+                    item.owner_id,
+                    ts,
+                    updated_at
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })?;
+
+        item.id = Some(id);
+        item.created_at = Some(ts);
+        item.updated_at = Some(updated_at);
+
+        Ok(id)
+    }
+
     pub fn update_from_cloud(&self, item: &Certificate) -> Result<()> {
         let id = item
             .id
@@ -581,36 +622,7 @@ impl Repository for CertificateRepository {
     }
 
     fn insert(&self, item: &mut Self::Entity) -> Result<i64> {
-        let ts = now();
-
-        // Serialize params with encryption for sensitive fields
-        let params_str = encrypt_certificate_params(&item.params);
-
-        let id = self.conn.with_connection(|conn| {
-            conn.execute(
-                "INSERT INTO certificates (name, kind, params, remark, sync_enabled, cloud_id, last_synced_at, owner_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    item.name,
-                    item.kind.to_string(),
-                    params_str,
-                    item.remark,
-                    if item.sync_enabled { 1i64 } else { 0i64 },
-                    item.cloud_id,
-                    item.last_synced_at,
-                    item.owner_id,
-                    ts,
-                    ts
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
-        })?;
-
-        item.id = Some(id);
-        item.created_at = Some(ts);
-        item.updated_at = Some(ts);
-
-        Ok(id)
+        self.insert_with_timestamp(item, None)
     }
 
     fn update(&self, item: &Self::Entity) -> Result<()> {

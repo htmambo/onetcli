@@ -49,7 +49,7 @@
                 <article class="screenshot-card">
                     <img :src="databaseImage" alt="OmniHub 数据库界面截图" />
                     <h3>多数据库管理</h3>
-                    <p>在同一个客户端里处理 PostgreSQL、MySQL、SQLite、SQL Server、Oracle、ClickHouse。</p>
+                    <p>在同一个客户端里管理 PostgreSQL、MySQL 和 SQLite。</p>
                 </article>
                 <article class="screenshot-card">
                     <img :src="sshImage" alt="OmniHub SSH 与 SFTP 界面截图" />
@@ -141,7 +141,7 @@
                 </article>
                 <article>
                     <h3>OmniHub 支持哪些数据库？</h3>
-                    <p>当前仓库文档中明确提到 PostgreSQL、MySQL、SQLite、SQL Server、Oracle、ClickHouse、Redis 和 MongoDB。</p>
+                    <p>SQL 工作区支持 PostgreSQL、MySQL 和 SQLite。Redis 和 MongoDB 各有独立的工作台。</p>
                 </article>
                 <article>
                     <h3>OmniHub 是否支持 SSH 和 SFTP？</h3>

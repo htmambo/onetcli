@@ -23,10 +23,6 @@
     <img src="https://img.shields.io/badge/MySQL-4479A1?logo=mysql&logoColor=white" alt="MySQL" />
     <img src="https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL" />
     <img src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite" />
-    <img src="https://img.shields.io/badge/DuckDB-FFF000?logo=duckdb&logoColor=black" alt="DuckDB" />
-    <img src="https://img.shields.io/badge/ClickHouse-FFCC01?logo=clickhouse&logoColor=black" alt="ClickHouse" />
-    <img src="https://img.shields.io/badge/SQL%20Server-CC2927?logo=microsoftsqlserver&logoColor=white" alt="SQL Server" />
-    <img src="https://img.shields.io/badge/Oracle-F80000?logo=oracle&logoColor=white" alt="Oracle" />
     <img src="https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white" alt="Redis" />
     <img src="https://img.shields.io/badge/MongoDB-47A248?logo=mongodb&logoColor=white" alt="MongoDB" />
     <img src="https://img.shields.io/badge/SSH-111827?logo=gnubash&logoColor=white" alt="SSH" />
@@ -76,11 +72,7 @@
 
 ### Database Workspace
 
-Connect to MySQL, PostgreSQL, SQLite, DuckDB, SQL Server, Oracle, and ClickHouse from a single interface. Browse schemas, tables, columns, indexes, foreign keys, procedures, functions, triggers, and sequences where supported.
-
-### External Database Drivers
-
-Extend database support beyond the built-in engines via external IPC drivers. Drop in a driver package (manifest + binary) and OmniHub loads it through a versioned protocol with manifest schema validation. Third-party drivers can be discovered through the marketplace.
+Connect to MySQL, PostgreSQL, and SQLite from a single interface. Browse schemas, tables, columns, indexes, foreign keys, procedures, functions, triggers, and sequences where supported.
 
 ### SQL Editor & Schema Tools
 
@@ -162,10 +154,6 @@ If macOS blocks the app after installing the DMG with "Apple cannot check it for
 sudo xattr -rd com.apple.quarantine /Applications/OmniHub.app
 ```
 
-### Oracle Support
-
-Oracle connections require [Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client/downloads.html) (Basic package). Download the version matching your platform and ensure the libraries are in your library search path.
-
 ## Getting Started
 
 1. Open OmniHub and create your first database connection.
@@ -199,6 +187,13 @@ Oracle connections require [Oracle Instant Client](https://www.oracle.com/databa
 
 ```bash
 cargo run -p main
+```
+
+On macOS, if Xcode Beta fails to compile AppKit headers or the Metal Toolchain is missing, use the installed Command Line Tools and let GPUI compile shaders at runtime:
+
+```bash
+DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo run -p main --features gpui/runtime_shaders
+DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo test --workspace --features gpui/runtime_shaders
 ```
 
 ### Development Checks
@@ -243,7 +238,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full development guide.
 |----------|--------------|
 | UI Framework | [GPUI](https://gpui.rs) |
 | Language | Rust |
-| Databases | tokio-postgres, mysql_async, rusqlite, tiberius, oracle, clickhouse |
+| Databases | tokio-postgres, mysql_async, rusqlite |
 | Redis / MongoDB | redis, mongodb |
 | SSH / SFTP | russh, russh-sftp |
 | Terminal | alacritty_terminal |
@@ -257,13 +252,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full development guide.
 <details>
 <summary><strong>Which databases are supported?</strong></summary>
 
-OmniHub has built-in database support for MySQL, PostgreSQL, SQLite, DuckDB, SQL Server, Oracle, and ClickHouse. It also includes dedicated Redis and MongoDB views.
-</details>
-
-<details>
-<summary><strong>Does Oracle need extra setup?</strong></summary>
-
-Yes. Oracle connections require Oracle Instant Client to be installed and available through your system library search path.
+OmniHub has built-in database support for MySQL, PostgreSQL, and SQLite. It also includes dedicated Redis and MongoDB views.
 </details>
 
 <details>

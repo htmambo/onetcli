@@ -3,6 +3,7 @@ server/node_modules
 web/node_modules
 server/dist
 web/dist
+*.tsbuildinfo
 data/*.db
 data/*.sqlite
 data/*.sqlite3

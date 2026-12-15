@@ -15,6 +15,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "check_clippy_diff.py"
@@ -91,6 +92,18 @@ class GatePathTests(unittest.TestCase):
         self.assertTrue(ccd.is_gated_path("crates/db/src/lib.rs"))
         self.assertFalse(ccd.is_gated_path("vendor/foo.rs"))
         self.assertFalse(ccd.is_gated_path("docs/x.md"))
+
+    def test_untracked_rust_sources_are_checked_before_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.object(ccd, "ROOT", Path(td)):
+            path = Path("crates/example/src/new file.rs")
+            (ccd.ROOT / path).parent.mkdir(parents=True)
+            (ccd.ROOT / path).write_text("fn example() {\n    todo!()\n}", encoding="utf-8")
+            with patch.object(ccd.subprocess, "run") as run:
+                run.side_effect = [
+                    ccd.subprocess.CompletedProcess([], 0, stdout=""),
+                    ccd.subprocess.CompletedProcess([], 0, stdout=f"{path}\0"),
+                ]
+                self.assertEqual({1, 2, 3}, ccd.changed_lines("HEAD").get(str(path)))
 
 
 class WriteBaselineTests(unittest.TestCase):

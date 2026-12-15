@@ -33,12 +33,12 @@ pub struct WebDavConfig {
 impl WebDavConfig {
     /// 构建完整的文件 URL
     fn build_url(&self, key: &str) -> String {
-        format!(
-            "{}/{}/{}",
-            self.endpoint.trim_end_matches('/'),
-            self.vault_path,
-            key
-        )
+        let base = self.endpoint.trim_end_matches('/');
+        let directory = self.vault_path.trim_matches('/');
+        if directory.is_empty() {
+            return format!("{base}/{key}");
+        }
+        format!("{base}/{directory}/{key}")
     }
 
     /// 构建 auth header
@@ -64,6 +64,33 @@ pub struct WebDavVault {
 impl WebDavVault {
     pub fn new(config: WebDavConfig, http: Arc<dyn HttpClient>) -> Self {
         Self { config, http }
+    }
+
+    async fn create_directories(&self) -> Result<(), CloudApiError> {
+        let mut url = self.config.endpoint.trim_end_matches('/').to_owned();
+        for name in self
+            .config
+            .vault_path
+            .split('/')
+            .filter(|part| !part.is_empty())
+        {
+            url.push('/');
+            url.push_str(name);
+            let request = Request::builder()
+                .method("MKCOL")
+                .uri(&url)
+                .header("Authorization", self.config.auth_header())
+                .body(AsyncBody::empty())
+                .map_err(|e| CloudApiError::NetworkError(e.to_string()))?;
+            let (status, _) = self.send_and_read(request).await?;
+            // WebDAV 对已经存在的集合返回 405。
+            if !status.is_success() && status != StatusCode::METHOD_NOT_ALLOWED {
+                return Err(CloudApiError::ServerError(
+                    t!("CloudSync.webdav_upload_failed", status = status.as_u16()).to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// 发送请求并读取响应体
@@ -97,17 +124,23 @@ impl BlobVault for WebDavVault {
         let now = chrono::Utc::now().timestamp_millis();
         let size = data.len() as u64;
 
-        let req = Request::builder()
-            .method("PUT")
-            .uri(&url)
-            .header("Authorization", self.config.auth_header())
-            .header("Content-Type", "application/octet-stream")
-            .body(AsyncBody::from(data))
-            .map_err(|e| CloudApiError::NetworkError(e.to_string()))?;
+        let data = bytes::Bytes::from(data);
+        let request = || {
+            Request::builder()
+                .method("PUT")
+                .uri(&url)
+                .header("Authorization", self.config.auth_header())
+                .header("Content-Type", "application/octet-stream")
+                .body(AsyncBody::from(data.clone()))
+                .map_err(|e| CloudApiError::NetworkError(e.to_string()))
+        };
+        let (mut status, _) = self.send_and_read(request()?).await?;
+        if status == StatusCode::CONFLICT && !self.config.vault_path.is_empty() {
+            self.create_directories().await?;
+            (status, _) = self.send_and_read(request()?).await?;
+        }
 
-        let (status, _) = self.send_and_read(req).await?;
-
-        if status.is_success() || status == StatusCode::CREATED {
+        if status.is_success() {
             Ok(BlobMeta {
                 key: key.to_string(),
                 size,

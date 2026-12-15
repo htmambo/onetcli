@@ -258,13 +258,6 @@ impl SortDirection {
             Self::Desc => "DESC",
         }
     }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Asc => "ASC",
-            Self::Desc => "DESC",
-        }
-    }
 }
 
 /// 排序条件

@@ -24,17 +24,13 @@ OmniHub 走 GPUI 原生界面路线，面向长时间打开、高频切换连接
 
 OmniHub 将多种数据库连接放进同一个桌面工作台，适合日常查询、结构浏览、数据检查和问题排查。
 
-明确支持或在仓库中提到的数据库能力包括：
+SQL 工作区支持以下三种数据库：
 
 - PostgreSQL
 - MySQL
 - SQLite
-- SQL Server
-- Oracle
-- ClickHouse
-- DuckDB
-- Redis
-- MongoDB
+
+Redis 和 MongoDB 各有独立的工作台。旧版外部驱动连接会在列表中标注为已停止支持，可删除。
 
 ![数据库对象浏览与 SQL 助手](/screenshots/database.png)
 

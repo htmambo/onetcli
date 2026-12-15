@@ -15,7 +15,7 @@
 //! ## 历史明文（V1）迁移
 //!
 //! 旧版本以明文 JSON 直接上传 bundle。下载端检测到明文时返回
-//! [`BundleAeadError::LegacyPlaintext`]，仅在调用方显式开启迁移信任开关时
+//! [`super::SyncError::LegacyPlaintextBundle`]，仅在调用方显式开启迁移信任开关时
 //! 接受旧数据，并在本次同步内立即以 V2 信封重加密上传（见 blob_vault_driver）。
 //!
 //! ## 防回滚
@@ -53,8 +53,6 @@ pub(crate) enum BundleAeadError {
     DecryptionFailed,
     /// AEAD 加密失败（理论上仅内部错误会触发）
     EncryptionFailed,
-    /// 检测到历史明文 bundle（V1），需要显式迁移信任流程
-    LegacyPlaintext,
 }
 
 impl std::fmt::Display for BundleAeadError {
@@ -64,7 +62,6 @@ impl std::fmt::Display for BundleAeadError {
             BundleAeadError::InvalidEnvelope => write!(f, "invalid bundle envelope"),
             BundleAeadError::DecryptionFailed => write!(f, "bundle decryption failed"),
             BundleAeadError::EncryptionFailed => write!(f, "bundle encryption failed"),
-            BundleAeadError::LegacyPlaintext => write!(f, "legacy plaintext bundle"),
         }
     }
 }
@@ -164,11 +161,8 @@ pub(crate) fn looks_like_legacy_plaintext(data: &[u8]) -> bool {
 
 /// 将 [`BundleAeadError`] 映射为 [`CryptoError`]（供云同步错误链复用）
 impl From<BundleAeadError> for CryptoError {
-    fn from(e: BundleAeadError) -> Self {
-        match e {
-            BundleAeadError::LegacyPlaintext => CryptoError::InvalidDataFormat,
-            _ => CryptoError::DecryptionFailed,
-        }
+    fn from(_: BundleAeadError) -> Self {
+        CryptoError::DecryptionFailed
     }
 }
 

@@ -136,7 +136,7 @@ def changed_lines(merge_base: str) -> dict[str, set[int]]:
     )
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr)
-        return {}
+        raise SystemExit(2)
 
     result: dict[str, set[int]] = defaultdict(set)
     current: str | None = None
@@ -158,6 +158,19 @@ def changed_lines(merge_base: str) -> dict[str, set[int]]:
             result[current].add(max(start, 1))
         else:
             result[current].update(range(start, start + length))
+    # git diff 只包含已跟踪文件，拆分出的新模块在暂存前也应接受检查。
+    untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", "main", "crates"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for name in untracked.stdout.split("\0"):
+        path = ROOT / name
+        if name.endswith(".rs") and not path.is_symlink() and path.is_file():
+            with path.open("rb") as source:
+                result[name].update(range(1, 1 + sum(1 for _ in source)))
     return result
 
 

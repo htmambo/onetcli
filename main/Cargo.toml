@@ -61,5 +61,6 @@ winresource = "0.1"
 workspace = true
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 log.workspace = true
 tracing-log = "0.2"

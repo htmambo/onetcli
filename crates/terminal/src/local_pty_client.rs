@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rust_i18n::t;
-use tokio::sync::{Mutex, mpsc};
 use std::sync::mpsc as std_mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::local_pty_protocol::{
     LocalPtyHostEvent, LocalPtyHostRequest, LocalPtySessionId, local_pty_endpoint,
@@ -304,7 +304,7 @@ mod tests {
             let mut config = crate::LocalConfig::default();
             config.shell = Some("/bin/sh".to_string());
             let (session_id, _) = client.spawn_sync(config, crate::TerminalSize::default())?;
-            let (request_tx, mut event_rx) = client.split();
+            let (request_tx, event_rx) = client.split();
 
             request_tx
                 .send(LocalPtyHostRequest::Input {

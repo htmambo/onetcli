@@ -1608,8 +1608,7 @@ impl Terminal {
         host_event_tx: UnboundedSender<TerminalEvent>,
         cx: &mut Context<Self>,
     ) {
-        let (bridge_tx, mut bridge_rx) =
-            unbounded_channel::<LocalPtyHostEvent>();
+        let (bridge_tx, mut bridge_rx) = unbounded_channel::<LocalPtyHostEvent>();
         let pump = std::thread::Builder::new()
             .name("host-event-pump".into())
             .spawn(move || {
@@ -1618,17 +1617,13 @@ impl Terminal {
                         Ok(event) => event,
                         Err(_) => {
                             // 生产端已全部释放：正常关闭
-                            tracing::debug!(
-                                "host-event-pump: 主机事件通道已关闭，泵线程正常退出"
-                            );
+                            tracing::debug!("host-event-pump: 主机事件通道已关闭，泵线程正常退出");
                             return;
                         }
                     };
                     if bridge_tx.send(event).is_err() {
                         // async 消费端已释放（executor 关闭或任务被 drop）
-                        tracing::debug!(
-                            "host-event-pump: async 消费端已断开，泵线程退出"
-                        );
+                        tracing::debug!("host-event-pump: async 消费端已断开，泵线程退出");
                         return;
                     }
                 }

@@ -718,3 +718,5 @@
 - **正确做法**：根条件与嵌套分组均从 schema 传递字段类型；单值、列表、范围共用字面量格式化。仅数值和布尔类型允许完整数值/布尔字面量透传，字符串与日期时间加单引号并转义；类型名判断不能包含 ENUM 可选值。
 - **验证方式**：`cargo test -p db_view --lib filter`；覆盖 CHAR 前导零、DATETIME、IN/BETWEEN、单引号、数字开头的表达式及缺失 schema 的回退。
 - **适用范围**：`crates/db_view/src/table_data/filter_types.rs` 与 `filter_editor.rs`。
+
+- **BlobVault 删除回归** 只断言第一次上传后的云端内容会漏掉旧设备回传。用两个独立的 `StorageManager::with_path` 和共享的 `MockVault`，通过 `blob_sync` 建立双方基线。一端删除，另一端新增，再让双方各同步一次。分别核对远端内容、本机副本和引用关系。直调 `upload_bundle` 不会建立本地快照基线。运行 `cargo test -p one-core --lib blob_vault_driver` 验证。

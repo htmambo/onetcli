@@ -5734,6 +5734,7 @@ dependencies = [
  "argon2 0.6.0-rc.8",
  "async-trait",
  "base64",
+ "bytes",
  "chrono",
  "dashmap 5.5.3",
  "dirs 6.0.0",

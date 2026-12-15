@@ -805,8 +805,8 @@ crates/sftp_view/src/lib.rs:clippy::expect_used:825
 crates/sftp_view/src/lib.rs:clippy::expect_used:4541
 crates/sftp_view/src/lib.rs:clippy::expect_used:4552
 crates/sftp_view/src/lib.rs:clippy::large_enum_variant:67
-crates/sftp_view/src/lib.rs:clippy::too_many_arguments:1946
-crates/sftp_view/src/lib.rs:clippy::too_many_arguments:2063
+crates/sftp_view/src/file_transfers.rs:clippy::too_many_arguments:4
+crates/sftp_view/src/file_transfers.rs:clippy::too_many_arguments:121
 crates/ssh/src/session_manager.rs:clippy::expect_used:402
 crates/ssh/src/session_manager.rs:clippy::expect_used:403
 crates/ssh/src/session_manager.rs:clippy::expect_used:414
@@ -1118,7 +1118,7 @@ crates/terminal_view/src/view.rs:clippy::clone_on_copy:2896
 crates/terminal_view/src/view.rs:clippy::clone_on_copy:3249
 crates/terminal_view/src/view.rs:clippy::expect_used:457
 crates/terminal_view/src/view.rs:clippy::too_many_arguments:1031
-crates/terminal_view/src/view.rs:clippy::too_many_arguments:2195
+crates/terminal_view/src/view/settings.rs:clippy::too_many_arguments:21
 crates/terminal_view/src/view.rs:clippy::unwrap_used:4255
 crates/terminal_view/src/view.rs:clippy::unwrap_used:5629
 crates/terminal_view/src/view.rs:clippy::unwrap_used:5632
